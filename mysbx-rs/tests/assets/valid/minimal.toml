@@ -1,0 +1,126 @@
+# mysbx sidecar config
+# The repo this sidecar belongs to is implicit: it is always mounted
+# read-write at its real host path and cannot be changed here
+# (docs/design/config.md D13).
+#
+# Every schema key is listed below in commented form: a commented key
+# decides nothing, so a fresh file leaves the host-wide layer
+# ($XDG_CONFIG_HOME/mysbx/config.toml) in charge. Uncomment only what
+# this repository needs.
+#
+# Everything is opt-in. Give a host-home path a `dest` under
+# /mysbx-home: HOME is /mysbx-home inside the sandbox, so a config
+# bound at its host path is invisible there (config.md D14).
+#
+# The parent chain (config.md D29): inherit from another TOML loaded
+# directly before this file. Paths in the D8 spellings — absolute,
+# `~/…`, or relative to this file's own directory. A missing parent is
+# a hard error; a parent inside the repo this sidecar belongs to is
+# refused (D3).
+#
+# parent = "../shared-mysbx.toml"
+#
+# backend = "bubblewrap"         # bubblewrap | nono | podman-gvisor | podman-krun | krun | microvm-qemu | microvm-ch
+#
+# The launcher profile (D30): when set, the run is REFUSED unless it
+# starts through that profile's launcher (mysbx-<profile>) — a repo
+# pinned to the assistant closure does not silently run with the
+# base one. A consistency contract, not a security boundary: the
+# actual tool closure is the launcher's own.
+#
+# profile = "assistant"
+#
+# The agent the interactive session starts (D32): a string KIND, one
+# of the names the build pins (MYSBX_AGENT_NAMES — `pi`, `opencode`,
+# whatever the host registered). Never a command: a layer may say
+# WHICH of the agents this build carries runs, never an argv (D4).
+# The sidecar wins when both layers decide; `--agent <kind>`/`--no-agent`
+# override the choice for one run.
+#
+# default-agent = "pi"
+#
+# network = "shared"             # none | proxy-only | shared (D20; the bool
+#                                # false/true stay aliases of none/shared); a
+#                                # sidecar may tighten, never widen
+# display = "off"                # off | waypipe, a Wayland channel (D18)
+#
+# Which nix store the sandbox sees (docs/design/guest-store.md): `baked`
+# runs the VM backends on their own store disk, no host store path enters
+# the sandbox; needs krun or microvm-qemu, refused elsewhere.
+# store = "host"                 # host | baked
+#
+# The network allowlist (D21): backend-agnostic, enforced by `nono` and
+# refused by a backend that cannot enforce it.
+#
+# allow-domains = ["api.openai.com", "github.com"]
+# connect-ports = [443, 22]
+# listen-ports = [8080]
+#
+# Nested virtualization (D27): hand the guest hardware virtualization
+# (`/dev/kvm`) so VMs can be developed inside the sandbox. Only the
+# `microvm-qemu` and `microvm-ch` backends honor it; every other
+# backend warns and drops the key (a missing feature never blocks a
+# run). Off by default: nested VMX widens the host KVM attack surface.
+#
+# nested-virt = true
+#
+# Additional host paths (D8): `path` absolute, `~/…` or relative to
+# this file; `dest` absolute and in-sandbox (default: the same path);
+# `mode` ro (default) or rw.
+#
+# [[mounts]]
+# path = "/home/user/.config/git"
+# dest = "/mysbx-home/.config/git"
+# mode = "ro"
+#
+# State directories (D15) persist across runs: each entry is backed by
+# <repo>.mysbx/state/<entry> and bound rw at /mysbx-home/<entry>.
+#
+# state-dirs = [".local/share/opencode", ".local/state/opencode"]
+#
+# Git metadata from outside the work tree (D13) that a `.git` FILE may
+# point at — an approval list, because the pointer inside the repo is
+# untrusted content (D3).
+#
+# git-dirs = ["/home/user/src"]
+#
+# Host variables to forward (D6): NAMES only — the values are read from
+# the host environment at launch, so no credential enters this file.
+#
+# forward-env = ["OPENAI_API_KEY"]
+#
+# Resource limits (D23): enforced by the podman backends, warned about
+# by the others. A krun VM takes whole vCPUs and more than 128 MiB.
+# `scratch-size` caps the per-run nix scratch disk (a krun/qemu VM
+# with guest nix; 64 MiB floor).
+#
+# memory = "8g"
+# cpus = 4
+# # scratch-size = "32g"
+# pids-limit = 1024
+#
+# The sandbox's own ssh keypair (D22) is always generated:
+# an ed25519 key at <repo>.mysbx/state/.ssh/id_ed25519, bound rw at
+# /mysbx-home/.ssh. Register the public key (printed on creation, and
+# by `mysbx ssh-pubkey`) as a GitHub deploy key or a gitolite keydir
+# entry, and git over ssh works without any host credential.
+
+# The interactive payload: which terminal multiplexer `mysbx`
+# starts instead of a plain shell (docs/design/config.md D17).
+# One of: "tmux", "workmux", "herdr", "aoe", "orca", "none".
+# `mysbx run -- CMD` is never wrapped in a session (cli.md D11).
+# Recorded from the host-wide user configuration layer, so this
+# file changes nothing until you edit it — the sidecar wins.
+multiplexer = "none"
+#
+# Variables for the sandbox (D6). A sidecar may ADD variables the user
+# config does not set; overriding one the user set is refused (D7).
+#
+# [env]
+# EDITOR = "nvim"
+#
+# Nix settings, rendered as NIX_CONFIG (D24). NIX_CONFIG itself cannot
+# be set through [env]: write the settings here.
+#
+# [nix]
+# experimental-features = "nix-command flakes"

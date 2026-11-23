@@ -1,0 +1,3631 @@
+// Copyright 2026 Maximilian Huber <oss@maximilian-huber.de>
+// SPDX-License-Identifier: MIT
+//! The two-layer configuration merge (docs/design/config.md D6, D7).
+//!
+//! Precedence, lowest first: built-in defaults → user config
+//! (`$XDG_CONFIG_HOME/mysbx/config.toml`) → sidecar `config.toml`
+//! (`<repo>.mysbx/config.toml`). Command-line flags are applied on top of
+//! the `Merged` value by a later item. The built-in defaults are already
+//! folded into every `Config` by the parser (`Config::default`), so this
+//! module merges exactly the two files.
+//!
+//! Both configuration files are **trusted** (docs/design/config.md D7):
+//!
+//! - **Mounts**: BOTH layers declare mounts directly. The sidecar needs
+//!   no covering user-config entry, may name any path and either mode
+//!   (`ro` and `rw` alike). The sidecar is not repo content: it lives
+//!   outside the repo (D2), is never mounted into the sandbox, and the
+//!   operator who cloned the repo is the one who wrote it — the same
+//!   person the user config belongs to. What still holds is
+//!   docs/design/config.md D9: nothing from the host filesystem is in
+//!   the sandbox unless one of the two files declared it. Both layers'
+//!   mounts simply concatenate — user layer first, sidecar layer second
+//!   — and duplicates are kept: bubblewrap applies binds in argv order,
+//!   so when both layers mount the same path with different modes the
+//!   later (sidecar) bind wins inside the sandbox.
+//! - **Env**: the sidecar *may* introduce variables the user config never
+//!   mentions, but *may not override* a variable the user config sets. The
+//!   asymmetry is deliberate: an invented variable is a value the repo
+//!   already controls, while overriding a user-set one is how a repo would
+//!   redirect a tool at something the user did not choose.
+//! - **Backend**: the sidecar may name a backend
+//!   (docs/design/cli.md D7: never auto-detected); presence or absence of
+//!   a backend is not a widening concern. Whatever either layer set is
+//!   carried through unchanged. The "backend cannot be silently absent"
+//!   hard error (neither layer named one) is NOT enforced here — it is
+//!   deferred to the CLI/item that consumes `Merged` and must start a
+//!   real backend.
+//! - **Network**: the sidecar may set `false`; it may NOT set `true` when
+//!   the user config has already set `false`. A layer that does not
+//!   mention `network` decided nothing — an omitted value never counts
+//!   as an explicit `true` (the tri-state `Option<bool>` mirrors
+//!   `backend`), so an empty/generated sidecar cannot re-enable what
+//!   the user config denied; the shared-by-default `true` of
+//!   docs/plan.md is applied only after the layers merged.
+//!
+//! A violation of the remaining rules (`[env]`, `network`) is a hard
+//! error naming the offending key and both files — never a warning.
+//!
+//! Every path is *resolved* and canonicalized eagerly, before the merge,
+//! and fails on a missing path (docs/design/config.md D8) — so the error
+//! message points at the layer that wrote the path. Resolution is this
+//! module's job because it is the only one that knows both `$HOME` and
+//! which file each mount came from:
+//!
+//! - `~/…` → expanded against `$HOME` (the `home` argument), the same
+//!   home for both layers: there is one invoking user.
+//! - a relative path → resolved against the **directory of the config
+//!   file that declared it**, so a user-config `foo` is
+//!   `~/.config/mysbx/foo` while a sidecar `foo` is
+//!   `<repo>.mysbx/foo`. A sidecar path never resolves against the user
+//!   config's directory.
+//! - an absolute path → taken as is.
+//!
+//! `..` is allowed in every form: canonicalization resolves it, so what
+//! is stored — and later mounted — is the real target of a `../…`,
+//! `~/…` or symlinked spelling, never the spelling itself.
+//!
+//! Mounts are never sorted or deduplicated: mount order is argv order,
+//! and a later `rw` bind nested inside an earlier `ro` bind is a real
+//! pattern (`../../../fns/bubblewrap-app.nix (as referenced by the spec)` relies on it). Every stored
+//! path (user layer and sidecar layer alike) is the canonicalized one:
+//! what gets mounted is what the path resolves to
+//! (docs/design/config.md D8).
+//!
+//! `merge` returns a distinct `Merged` type so no later code can
+//! accidentally consume an unmerged layer: `Merged` is the only input
+//! item 4 (the argv builder) accepts. `Config` values are layer *inputs*
+//! and never leave this module's boundary as effective configuration.
+
+use crate::config::{Config, Display, HostServiceRow, Mount, Multiplexer, Network, Store};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// The effective configuration after both configuration layers merged.
+/// The only input item 4 (the argv builder) accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merged {
+    /// The backend from whichever layer decided it; `None` only when
+    /// neither layer named one (docs/design/cli.md D7: never
+    /// auto-detected).
+    pub backend: Option<String>,
+    /// The launcher profile the merged configuration requires
+    /// (docs/design/config.md D30): resolved once from the layers'
+    /// tri-state values, like `backend` — the sidecar wins when both
+    /// layers name one, and `None` means neither did (the gate
+    /// admits every launcher). Unlike `network` there is no
+    /// narrowing rule: the key is not an access grant, it names
+    /// which launcher binary must have started the run — a
+    /// disagreement between the layers is resolved, not refused
+    /// (the user config may host-wide demand a profile the sidecar
+    /// narrows per repo, and vice versa).
+    pub profile: Option<String>,
+    /// The effective network policy (docs/design/config.md D20),
+    /// resolved once from the layers' tri-state values — the stricter
+    /// explicit value, with the shared default applied, so nothing
+    /// downstream of the merge may re-decide it.
+    pub network: Network,
+    /// The effective nested-virtualization sense of a `microvm-qemu`
+    /// run (docs/design/config.md D27), resolved once from the layers'
+    /// tri-state values — a plain `bool` on purpose, like `network`:
+    /// the default (off) is already applied, and nothing downstream
+    /// of the merge may re-decide it. The same narrowing SHAPE as
+    /// `network`'s (a sidecar may not widen), but the rule is a
+    /// boolean one: a user-config `false` is a host-wide deny the
+    /// sidecar cannot lift (`NestedVirtUpgrade` is the hard error),
+    /// otherwise either layer may enable it.
+    pub nested_virt: bool,
+    /// Which multiplexer the interactive payload is
+    /// (docs/design/config.md D17): resolved once from the layers'
+    /// tri-state values, like `backend`, so nothing downstream may
+    /// re-decide it. Unlike `network` there is no narrowing rule —
+    /// the key grants no host access, so the sidecar simply wins when
+    /// both layers decide (D17).
+    pub multiplexer: Multiplexer,
+    /// How a Wayland display reaches the sandbox
+    /// (docs/design/config.md D18): resolved once from the layers'
+    /// tri-state values, like `multiplexer` — and like it without a
+    /// narrowing rule, because the channel it selects is waypipe-
+    /// controlled on both ends (the socket directory it binds holds
+    /// exactly one waypipe socket) and exposes nothing else of the
+    /// host. The sidecar wins when both layers decide; `off` when
+    /// neither said anything.
+    pub display: Display,
+    /// User-config mounts first (in declaration order), then the sidecar
+    /// mounts (in their declaration order within the sidecar file).
+    /// Never sorted, never deduplicated — a repeated path is a repeated
+    /// bind, and the last bind wins inside the sandbox.
+    pub mounts: Vec<Mount>,
+    /// Effective environment: user-config variables plus the accepted
+    /// sidecar-only variables (overrides were rejected before this value
+    /// existed).
+    pub env: BTreeMap<String, String>,
+    /// Effective nix settings (the `[nix]` table): user-config
+    /// entries plus accepted sidecar entries — the same asymmetry as
+    /// `env` (overrides rejected before this value existed).
+    pub nix: BTreeMap<String, String>,
+    /// Host directories approved as git metadata targets (review-2
+    /// item 1): a repo-writable `.git` FILE may only cause a bind
+    /// when its resolved target is at or below one of these. Both
+    /// layers contribute; the union is the approval set (a sidecar
+    /// entry is trusted user policy — D5 — and a user entry is the
+    /// host-wide pre-approval). All canonicalized eagerly (D8), so a
+    /// dangling approval is a hard error at load time.
+    pub git_dirs: Vec<PathBuf>,
+    /// State directories (docs/design/config.md D15): both layers'
+    /// `state-dirs` entries, user layer first, deduplicated while
+    /// keeping the first occurrence (order-stable). Each entry is a
+    /// path below the sandbox home (`/mysbx-home/<entry>`); the host
+    /// backing directory `<sidecar>/state/<entry>` is synthesized by
+    /// the CLI at run time — the merge keeps only the declared shapes.
+    /// The parser has already rejected every ambiguous spelling
+    /// (absolute, `~/`, `.`/`..`), so no canonicalization happens
+    /// here: there is nothing on the host to resolve yet.
+    pub state_dirs: Vec<String>,
+    /// Host environment variables to forward into the sandbox when set
+    /// at launch (the `forward-env` key): both layers' entries, user
+    /// layer first, deduplicated keeping the first occurrence — the
+    /// same concatenation rule as `state-dirs`. The CLI concatenates
+    /// the result onto its built-in default list
+    /// (`FORWARDED_ENV_VARS`, lib.rs), so these are ADDITIONS to the
+    /// default, never a replacement.
+    pub forward_env: Vec<String>,
+    /// Domains the sandbox may connect to (`allow-domains`,
+    /// bd myconfig-mo3.1): both layers declare, the lists concatenate
+    /// user layer first, deduplicated by exact string keeping the
+    /// first occurrence (order-stable) — the same rule as
+    /// `state-dirs`/`forward-env`. Backend-agnostic policy: a backend
+    /// that cannot enforce it refuses the run in the pipeline
+    /// (lib.rs), not here.
+    pub allow_domains: Vec<String>,
+    /// TCP ports the sandbox may connect out to (`connect-ports`,
+    /// bd myconfig-mo3.1): both layers' entries, user layer first,
+    /// deduplicated numerically keeping the first occurrence — the
+    /// same rule as `allow_domains`.
+    pub connect_ports: Vec<u16>,
+    /// TCP ports the sandbox may listen on (`listen-ports`,
+    /// bd myconfig-mo3.1): same concatenation and dedup rule as
+    /// [`Merged::connect_ports`].
+    pub listen_ports: Vec<u16>,
+    /// The `[[host-services]]` rows (docs/design/config.md D34, bd
+    /// myconfig-db56): named host loopback forwards, concatenated
+    /// user layer first, deduplicated BY NAME keeping the FIRST
+    /// occurrence — the D15 rule. A name appearing in both layers
+    /// with DIFFERENT ports is a merge REFUSAL (the run is refused,
+    /// exit 70): two forwards for one selector is a policy the argv
+    /// cannot express, and a silent first-win would hide a
+    /// disagreement the operator must see.
+    pub host_services: Vec<HostServiceRow>,
+    /// Resource limits (`memory`, `cpus`, `pids-limit`,
+    /// docs/design/config.md D23): each from the sidecar when it
+    /// decided, else from the user layer — like `multiplexer`, no
+    /// narrowing rule, a limit grants no host access. `None` when
+    /// neither layer set it. The `MYSBX_PODMAN_*` env pins override
+    /// them per invocation (lib.rs).
+    pub memory: Option<String>,
+    /// The per-run nix scratch disk cap (`scratch-size`): same
+    /// layering as `memory`; `None` when neither layer set it. The
+    /// `MYSBX_KRUN_SCRATCH_SIZE` env pin overrides both layers.
+    pub scratch_size: Option<String>,
+    pub cpus: Option<String>,
+    pub pids_limit: Option<u32>,
+    /// Which nix store the sandbox sees (`store`, docs/design/
+    /// guest-store.md): the layer decision — the sidecar wins when
+    /// both decide — `None` when neither layer did. The built-in
+    /// default is applied by [`Merged::resolved_store`], never here:
+    /// it depends on the effective backend (only the two VM backends
+    /// can attach a store disk) and the wrapper's
+    /// `MYSBX_VM_STORE_DISK` pin, facts the merge does not own.
+    pub store: Option<Store>,
+    /// Which agent the interactive session starts (`default-agent`,
+    /// docs/design/config.md D32): the layer decision — the sidecar
+    /// wins when both decide, like `multiplexer`, because the key
+    /// selects an agent of the pinned registry and grants no host
+    /// access. `None` when neither layer decided: no agent starts.
+    /// The CLI resolves the kind against the wrapper's
+    /// `MYSBX_AGENT_NAMES`/`MYSBX_AGENTS_FILE` pins and applies the
+    /// `--agent`/`--no-agent` overrides; the resolved kind reaches
+    /// the sandbox as the `MYSBX_AGENT_*` environment the entry
+    /// scripts read.
+    pub default_agent: Option<String>,
+}
+
+impl Merged {
+    /// The effective store of a run: the layer decision when one
+    /// made it; else the built-in default — `baked` on the two VM
+    /// backends (`krun`, `microvm-qemu`) when the wrapper pins the
+    /// guest-own store disk (`MYSBX_VM_STORE_DISK`, baked by the
+    /// Nix wrapper when the host sets
+    /// `myconfig.ai.dev.mysbx.vm.store.enable`), `host` everywhere
+    /// else. The default must stay backend-shaped: a blanket `baked`
+    /// would warn-and-fall-back on every silent run on the other
+    /// backends (no disk can attach there), so the narrowing flips
+    /// only where it can hold its promise.
+    pub fn resolved_store(&self) -> Store {
+        match self.store {
+            Some(s) => s,
+            None => {
+                // The two VM backends that can attach the disk — asked
+                // of the registry (bd myconfig-9wkp.2), never a local
+                // name list.
+                let vm = self
+                    .backend
+                    .as_deref()
+                    .and_then(crate::backends::find)
+                    .is_some_and(|row| row.store_disk);
+                let pinned = std::env::var_os("MYSBX_VM_STORE_DISK").is_some_and(|v| !v.is_empty());
+                if vm && pinned {
+                    Store::Baked
+                } else {
+                    Store::Host
+                }
+            }
+        }
+    }
+
+    /// The merged `[nix]` settings as a `NIX_CONFIG` value — `key =
+    /// value` lines, NEWLINE-separated (nix reads the variable IN
+    /// ADDITION to its conf files, so on the bwrap backends this
+    /// composes with the wrapper-pinned `/etc/nix/nix.conf`). Empty
+    /// when neither layer declared anything — no `NIX_CONFIG` is
+    /// set at all then, so nix runs on its defaults (plus the pin).
+    /// The key grammar was validated at the schema edge
+    /// (config.rs `nix_settings`), the values are taken verbatim —
+    /// a value is one nix setting's value, not a file format.
+    pub fn nix_config(&self) -> Option<String> {
+        if self.nix.is_empty() {
+            return None;
+        }
+        Some(
+            self.nix
+                .iter()
+                .map(|(k, v)| format!("{k} = {v}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// The state-directory entries a run actually binds: the merged
+    /// `state-dirs` declarations, plus the implicit `.ssh` entry of
+    /// the sandbox's own SSH keypair (docs/design/config.md D22) — a
+    /// declared entry of the same name wins (identical semantics: the
+    /// backing store is the same `<sidecar>/state/.ssh`, and the
+    /// generation step targets it either way). Every backend's argv
+    /// builder consumes THIS list, so the ssh bind flows through the
+    /// same guards as a declared one (nesting, hidden mounts,
+    /// symlinkable dests, the state-tree policy checks).
+    pub fn effective_state_dirs(&self) -> Vec<String> {
+        // The implicit entry goes FIRST, like every implicit bind (the
+        // repo precedes the configured mounts): nono's nesting check
+        // is directional — it sees only an outer-before-inner pair —
+        // so a declared `.ssh/sub` must meet `.ssh` as its PREDECESSOR
+        // to be refused as nesting instead of tripping the later
+        // state-tree guard with a confusing message.
+        let mut entries = Vec::with_capacity(self.state_dirs.len() + 1);
+        if !self.state_dirs.iter().any(|e| e == ".ssh") {
+            entries.push(".ssh".to_owned());
+        }
+        entries.extend(self.state_dirs.iter().cloned());
+        entries
+    }
+
+    /// The host backing directory of the sandbox SSH keypair (D22):
+    /// `<sidecar>/state/.ssh`, the state tree the `state-dirs` entries
+    /// live in (D15) — created symlink-free at run time, never by a
+    /// `--dry-run`.
+    pub fn ssh_store_dir(&self, sidecar: &Path) -> PathBuf {
+        sidecar.join("state").join(".ssh")
+    }
+}
+
+/// How a mount source relates to the invoking user's home directory
+/// (review-3 item 4): `~` is not a valid mount source, and neither is
+/// any host directory that contains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeRelation {
+    /// The source IS the home directory (`path = "~/"` or a symlink
+    /// resolving to it).
+    Equal,
+    /// The source CONTAINS the home directory (`path = "/home"`, or a
+    /// checkout root the home lives below).
+    Contains,
+}
+
+/// Why the two configuration layers could not be merged or loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// A path in one of the layers could not be canonicalized. Which file
+    /// wrote the path is part of the message (D8: fail in the layer).
+    Canonicalize {
+        file: PathBuf,
+        key: String,
+        /// The path exactly as written in the file, before `~/`
+        /// expansion and relative resolution — what the user has to
+        /// search for in their editor.
+        raw: String,
+        /// The resolved (absolute, not yet canonicalized) path.
+        path: PathBuf,
+        source: String,
+    },
+    /// A mount source is — or contains — the invoking user's home
+    /// directory, which the sandbox's base design keeps out entirely
+    /// (docs/design/config.md D14: `HOME` is a fresh tmpfs, and the
+    /// report says "the host home is not mounted"). A mount that
+    /// re-exposes it would make that line false (review-3 item 4).
+    HomeExposed {
+        /// The mount source, canonicalized.
+        source: PathBuf,
+        /// How the source relates to the home directory.
+        relation: HomeRelation,
+    },
+    /// A sidecar `[env]` entry overrides a user-set variable.
+    EnvOverride { key: String, message: String },
+    /// The sidecar re-enables the network the user config set to `false`.
+    NetworkUpgrade { message: String },
+    /// The sidecar re-enables nested virtualization the user config set
+    /// to `false` (docs/design/config.md D27) — the same narrowing
+    /// violation as [`Error::NetworkUpgrade`].
+    NestedVirtUpgrade { message: String },
+    /// Two trusted layers disagree over one `[[host-services]]` name
+    /// (docs/design/config.md D34, bd myconfig-db56): the same selector
+    /// with two different ports. A merge refusal — either silent
+    /// resolution would drop a row the operator wrote.
+    HostServiceConflict {
+        name: String,
+        earlier_port: u16,
+        later_port: u16,
+    },
+    /// Reading or parsing one of the layers failed.
+    Load(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Canonicalize {
+                file,
+                key,
+                raw,
+                path,
+                source,
+            } => write!(
+                f,
+                "{}: `{}`: cannot canonicalize `{}`{} — every path must exist and resolve (docs/design/config.md D8): {}",
+                file.display(),
+                key,
+                raw,
+                if Path::new(raw) == path {
+                    String::new()
+                } else {
+                    format!(" (resolved to {})", path.display())
+                },
+                source,
+            ),
+            Error::HomeExposed { source, relation } => write!(
+                f,
+                "[[mounts]] path {} {} the invoking user's home directory — \
+                 the sandbox keeps the host home out entirely (`HOME` is a \
+                 fresh tmpfs, and the report says it is not mounted, \
+                 docs/design/config.md D14); grant the specific \
+                 subdirectory instead (review-3 item 4)",
+                source.display(),
+                match relation {
+                    HomeRelation::Equal => "is",
+                    HomeRelation::Contains => "contains",
+                },
+            ),
+            Error::EnvOverride { key, message } => write!(f, "{message} (key: `{key}`)"),
+            Error::NetworkUpgrade { message } => f.write_str(message),
+            Error::NestedVirtUpgrade { message } => f.write_str(message),
+            Error::HostServiceConflict {
+                name,
+                earlier_port,
+                later_port,
+            } => write!(
+                f,
+                "two configuration layers name the host service `{name}` with \
+                 different ports ({earlier_port} vs {later_port}); a row's name selects \
+                 exactly one forward — align the rows or drop one \
+                 (docs/design/config.md D34)"
+            ),
+            Error::Load(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Fold one adjacent (ancestor, child) pair of the parent chain
+/// (docs/design/config.md D29) into a single `Config` — the SAME
+/// per-key rules `merge` applies to (user, sidecar): the child plays
+/// the sidecar's role (it may introduce keys, it must not override
+/// ancestor-set ones, it may tighten `network`/`nested-virt`, never
+/// widen), so one chain folds into exactly the layer shape `merge`
+/// already consumes. The result's `parent` is `None` — the chain is
+/// consumed by the fold.
+///
+/// Deliberately NOT a shared helper with `merge` (the bead's review
+/// constraint): `merge` also applies the Shared/off/store DEFAULTS and
+/// canonicalizes against the host; folding a chain must keep every
+/// tri-state `None` untouched so the LATER merge decides defaults.
+fn fold_two(
+    earlier: Config,
+    later: Config,
+    earlier_file: &Path,
+    later_file: &Path,
+) -> Result<Config, Error> {
+    if let (Some(earlier_net), Some(later_net)) = (earlier.network, later.network) {
+        if later_net > earlier_net {
+            return Err(Error::NetworkUpgrade {
+                message: format!(
+                    "{}: network = \"{}\" widens the network the parent config {} set to \"{}\" — a child may tighten the network, never widen it (docs/design/config.md D20, D29)",
+                    later_file.display(),
+                    later_net,
+                    earlier_file.display(),
+                    earlier_net,
+                ),
+            });
+        }
+    }
+    if earlier.nested_virt == Some(false) && later.nested_virt == Some(true) {
+        return Err(Error::NestedVirtUpgrade {
+            message: format!(
+                "{}: nested-virt = true re-enables the nested virtualization the parent config {} denied with `nested-virt = false` — a child may deny it, never re-enable it (docs/design/config.md D27, D29)",
+                later_file.display(),
+                earlier_file.display(),
+            ),
+        });
+    }
+    for (key, value) in &later.env {
+        if let Some(earlier_value) = earlier.env.get(key) {
+            return Err(Error::EnvOverride {
+                key: key.clone(),
+                message: format!(
+                    "{}: [env] {} = {:?} overrides the parent config {}, which sets it to {:?} — a child may introduce new variables but must not override parent-set ones (docs/design/config.md D29)",
+                    later_file.display(),
+                    key,
+                    value,
+                    earlier_file.display(),
+                    earlier_value,
+                ),
+            });
+        }
+    }
+    for (key, value) in &later.nix {
+        if let Some(earlier_value) = earlier.nix.get(key) {
+            return Err(Error::EnvOverride {
+                key: format!("nix.{key}"),
+                message: format!(
+                    "{}: [nix] {} = {:?} overrides the parent config {}, which sets it to {:?} — a child may introduce new settings but must not override parent-set ones (docs/design/config.md D29)",
+                    later_file.display(),
+                    key,
+                    value,
+                    earlier_file.display(),
+                    earlier_value,
+                ),
+            });
+        }
+    }
+    let dedupe = |earlier_list: &[String], later_list: &[String]| -> Vec<String> {
+        let mut seen: Vec<&str> = Vec::new();
+        earlier_list
+            .iter()
+            .chain(later_list.iter())
+            .filter(|e| {
+                if seen.contains(&e.as_str()) {
+                    false
+                } else {
+                    seen.push(e.as_str());
+                    true
+                }
+            })
+            .cloned()
+            .collect()
+    };
+    let dedupe_ports = |earlier_list: &[u16], later_list: &[u16]| -> Vec<u16> {
+        let mut seen: Vec<u16> = Vec::new();
+        earlier_list
+            .iter()
+            .chain(later_list.iter())
+            .filter(|p| {
+                if seen.contains(p) {
+                    false
+                } else {
+                    seen.push(**p);
+                    true
+                }
+            })
+            .copied()
+            .collect()
+    };
+    let mut env = earlier.env;
+    env.extend(later.env);
+    let mut nix = earlier.nix;
+    nix.extend(later.nix);
+    Ok(Config {
+        backend: later.backend.or(earlier.backend),
+        network: match (earlier.network, later.network) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        },
+        nested_virt: match (earlier.nested_virt, later.nested_virt) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (None, None) => None,
+        },
+        multiplexer: later.multiplexer.or(earlier.multiplexer),
+        display: later.display.or(earlier.display),
+        // mounts and git-dirs: plain concat, earlier first — the later
+        // bind/entry wins inside the sandbox, exactly like the sidecar's
+        // over the user's. Paths are already canonicalized per file.
+        mounts: {
+            let mut m = earlier.mounts;
+            m.extend(later.mounts);
+            m
+        },
+        env,
+        nix,
+        git_dirs: {
+            let mut g = earlier.git_dirs;
+            g.extend(later.git_dirs);
+            g
+        },
+        state_dirs: dedupe(&earlier.state_dirs, &later.state_dirs),
+        forward_env: dedupe(&earlier.forward_env, &later.forward_env),
+        allow_domains: dedupe(&earlier.allow_domains, &later.allow_domains),
+        connect_ports: dedupe_ports(&earlier.connect_ports, &later.connect_ports),
+        listen_ports: dedupe_ports(&earlier.listen_ports, &later.listen_ports),
+        host_services: merge_host_services(&earlier.host_services, &later.host_services)?,
+        memory: later.memory.or(earlier.memory),
+        scratch_size: later.scratch_size.or(earlier.scratch_size),
+        cpus: later.cpus.or(earlier.cpus),
+        pids_limit: later.pids_limit.or(earlier.pids_limit),
+        store: later.store.or(earlier.store),
+        // profile (config.md D30): the later (child) layer wins
+        // where it decided, like `backend` — the same sidecar-wins
+        // rule `merge` applies.
+        profile: later.profile.or(earlier.profile),
+        // default-agent (config.md D32): the later layer wins where it
+        // decided, like `multiplexer` — the key selects an agent of
+        // the pinned registry, never a command, so a disagreement is
+        // resolved, never refused.
+        default_agent: later.default_agent.or(earlier.default_agent),
+        // The chain is consumed by the fold: the folded layer has no
+        // parent of its own.
+        parent: None,
+    })
+}
+
+/// Merge the `[[host-services]]` rows of two layers (docs/design/
+/// config.md D34, bd myconfig-db56): the D15 rule — the earlier
+/// (user/parent) layer first, the later (sidecar/child) layer's rows
+/// added, deduplicated BY NAME keeping the FIRST occurrence. A name
+/// spelled in BOTH layers with DIFFERENT ports is a REFUSAL: either
+/// silent resolution would drop a row the operator wrote, and two
+/// forwards for one selector is a policy the broker argv cannot
+/// express. Identical rows in both layers are the same row — the
+/// first occurrence wins and nothing is lost.
+fn merge_host_services(
+    earlier: &[HostServiceRow],
+    later: &[HostServiceRow],
+) -> Result<Vec<HostServiceRow>, Error> {
+    let mut rows: Vec<HostServiceRow> = Vec::new();
+    let mut push = |row: &HostServiceRow, rows: &mut Vec<HostServiceRow>| {
+        if let Some(existing) = rows.iter().find(|r| r.name == row.name) {
+            if existing.port != row.port {
+                return Err(Error::HostServiceConflict {
+                    name: row.name.clone(),
+                    earlier_port: existing.port,
+                    later_port: row.port,
+                });
+            }
+            return Ok(());
+        }
+        rows.push(row.clone());
+        Ok(())
+    };
+    for row in earlier.iter().chain(later.iter()) {
+        push(row, &mut rows)?;
+    }
+    Ok(rows)
+}
+
+/// Load the user config and the sidecar config for `repo`'s sidecar
+/// directory. The user config lives at
+/// `$XDG_CONFIG_HOME/mysbx/config.toml`, falling back to
+/// `~/.config/mysbx/config.toml` when `XDG_CONFIG_HOME` is unset.
+/// A file that does not exist is an *empty layer*; a file that exists but
+/// cannot be read or parsed is a hard error.
+pub fn load_layers(
+    home: &Path,
+    xdg_config_home: Option<&str>,
+    sidecar_dir: &Path,
+) -> Result<LoadedLayers, Error> {
+    load_layers_ext(home, xdg_config_home, sidecar_dir, None)
+}
+
+/// [`load_layers`] with the `--config <path>` override (cli.md D31):
+/// `config_override` names the file whose parsed layer REPLACES the
+/// sidecar layer — the sidecar directory itself (state, clones,
+/// `result.json`) is not redirected, only where the second
+/// configuration layer is read from. `None` is the derived
+/// `<sidecar>/config.toml`, as ever. The override keeps the override's
+/// own layer name — "sidecar" — in every error and attribution, so the
+/// refusal messages name the layer the operator overrode, never the
+/// file it did not come from. The repo-root derivation for the D3
+/// containment check of `parent` still comes from `sidecar_dir`: the
+/// REPO is what must not decide the configuration, and the repo does
+/// not move with the config file.
+pub fn load_layers_ext(
+    home: &Path,
+    xdg_config_home: Option<&str>,
+    sidecar_dir: &Path,
+    config_override: Option<&Path>,
+) -> Result<LoadedLayers, Error> {
+    let user_path = user_config_path(home, xdg_config_home);
+    let sidecar_path = config_override
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| sidecar_dir.join("config.toml"));
+    // The repo the sidecar belongs to (D2: `<repo>.mysbx`), for the D3
+    // containment refusal of `parent` — a file the sandbox can write
+    // must not decide the configuration. Derived by stripping the
+    // `.mysbx` suffix; a sidecar dir without the suffix has no derivable
+    // repo, and the check degrades to "skipped" rather than guessing.
+    let repo_root: Option<PathBuf> = sidecar_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".mysbx"))
+        .map(|n| sidecar_dir.with_file_name(n));
+    let user = load_layer_chain(&user_path, "user", home, repo_root.as_deref())?;
+    let sidecar = load_layer_chain(&sidecar_path, "sidecar", home, repo_root.as_deref())?;
+    Ok(LoadedLayers {
+        user: (user.config, user.top),
+        sidecar: (sidecar.config, sidecar.top),
+        user_parents: user.parents,
+        sidecar_parents: sidecar.parents,
+        user_files: user.files,
+        sidecar_files: sidecar.files,
+    })
+}
+
+/// The two loaded layers with the exact paths they were loaded from, so
+/// callers pass truthful file paths to [`merge`] (whose violation messages
+/// name them) without re-implementing the `$XDG_CONFIG_HOME` fallback —
+/// plus each layer's parent-chain ancestors (docs/design/config.md D29),
+/// in load order (deepest ancestor first), for the consumers that must
+/// attribute a key to the file that wrote it.
+pub struct LoadedLayers {
+    pub user: (Config, PathBuf),
+    pub sidecar: (Config, PathBuf),
+    pub user_parents: Vec<PathBuf>,
+    pub sidecar_parents: Vec<PathBuf>,
+    /// Every file of each chain with its own parsed config, in load
+    /// order (ancestors first, the top file LAST) — for the
+    /// attribution consumers that must name the file that wrote a
+    /// key. The top file is included; an absent layer has no files.
+    pub user_files: Vec<(PathBuf, Config)>,
+    pub sidecar_files: Vec<(PathBuf, Config)>,
+}
+
+// `Debug` is required by tests that `unwrap_err()` a `load_layers` result.
+impl std::fmt::Debug for LoadedLayers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedLayers")
+            .field("user", &self.user.1)
+            .field("user_parents", &self.user_parents)
+            .field("sidecar", &self.sidecar.1)
+            .field("sidecar_parents", &self.sidecar_parents)
+            .finish()
+    }
+}
+
+/// One layer's configuration, folded from its whole parent chain
+/// (docs/design/config.md D29): [`ChainLoaded::config`] behaves exactly
+/// like a single-file layer — `merge` and every consumer downstream stay
+/// untouched — while [`ChainLoaded::parents`] records which files took
+/// part, in load order.
+pub struct ChainLoaded {
+    pub config: Config,
+    /// The chain's own file, the path the caller named (not canonicalized
+    /// — `LoadedLayers` passes it on to `merge` verbatim).
+    pub top: PathBuf,
+    /// The chain's ancestors in load order: the deepest ancestor first,
+    /// the top's own parent last — the sequence the files were read in.
+    /// Empty when the top file names no parent.
+    pub parents: Vec<PathBuf>,
+    /// Every file of the chain with its OWN parsed config, in load order
+    /// — ancestors first, the top file LAST. The fold collapses the
+    /// configs into [`Self::config`], but attribution consumers (the
+    /// credential offences, the report) must name the file that WROTE a
+    /// key, not the top file that inherited it.
+    pub files: Vec<(PathBuf, Config)>,
+}
+
+// Required by the tests that `unwrap_err()` a chain load.
+impl std::fmt::Debug for ChainLoaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChainLoaded")
+            .field("top", &self.top)
+            .field("parents", &self.parents)
+            .finish()
+    }
+}
+
+/// Load one layer WITH its parent chain (docs/design/config.md D29):
+/// the top file's `parent` names another TOML loaded directly before
+/// itself, chains are supported, and the same overwrite rules apply
+/// between every adjacent (ancestor, child) pair as between the user
+/// config and the sidecar — the child may tighten, never widen, and may
+/// not override a key the ancestor set.
+///
+/// An absent top file is the all-defaults layer with no chain (the
+/// existing `load_optional` rule); an explicitly NAMED parent that is
+/// missing, unreadable or schema-broken is a hard error — unlike the
+/// absent base layer, a parent is referenced, so its absence is a
+/// broken reference, not an empty layer.
+///
+/// `repo_root` enables the D3 containment refusal: a parent whose
+/// canonical path is inside the repo is content the sandbox can write,
+/// so it must not decide the configuration. `None` skips the check
+/// (the caller has no repo context); a `repo_root` that cannot be
+/// canonicalized skips it too — never a false refusal.
+pub fn load_layer_chain(
+    start: &Path,
+    layer: &str,
+    home: &Path,
+    repo_root: Option<&Path>,
+) -> Result<ChainLoaded, Error> {
+    if !start.exists() {
+        return Ok(ChainLoaded {
+            config: Config::default(),
+            top: start.to_path_buf(),
+            parents: Vec::new(),
+            files: Vec::new(),
+        });
+    }
+    // The walk is ITERATIVE: a chain may be arbitrarily deep, and a
+    // recursive walk would overflow the stack on a maliciously long
+    // one before any cycle detection could even run.
+    let mut walk: Vec<(Config, PathBuf)> = Vec::new();
+    // Cycle detection by CANONICAL path: the same file reached through
+    // two spellings (a symlink, `..`) is still the same file, and the
+    // seen-set is per chain — the same file may legally appear in BOTH
+    // chains (a sidecar parent pointing at the user config's parent
+    // shares it, without being a cycle).
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let repo_canon = repo_root.and_then(|r| std::fs::canonicalize(r).ok());
+    let mut current = start.to_path_buf();
+    loop {
+        let canon = std::fs::canonicalize(&current).map_err(|e| {
+            Error::Load(format!(
+                "{} ({} config): cannot canonicalize: {e}",
+                current.display(),
+                layer
+            ))
+        })?;
+        if seen.contains(&canon) {
+            let mut chain: Vec<String> = seen.iter().map(|p| p.display().to_string()).collect();
+            chain.push(canon.display().to_string());
+            return Err(Error::Load(format!(
+                "{} ({} config): parent chain is a cycle: {} — every parent is loaded before its child, so a file cannot be its own ancestor (docs/design/config.md D29)",
+                current.display(),
+                layer,
+                chain.join(" -> ")
+            )));
+        }
+        seen.push(canon);
+        let mut cfg = load_optional(&current, layer)?;
+        // Per-file facts are preserved during the fold: a parent's
+        // RELATIVE paths resolve against the parent's own directory,
+        // not the top file's — so each file's mounts and git-dirs are
+        // canonicalized HERE, against the file being read. merge()
+        // canonicalizes again, idempotently for absolute paths.
+        cfg.mounts = canonicalize_layer(&cfg, &current, home)?
+            .into_iter()
+            .map(|(canon, m)| Mount {
+                path: canon.to_string_lossy().into_owned(),
+                dest: m.dest,
+                mode: m.mode,
+                file: m.file,
+            })
+            .collect();
+        cfg.git_dirs = canonicalize_git_dirs(&cfg, &current, home)?
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let parent_raw = cfg.parent.take();
+        walk.push((cfg, current.clone()));
+        match parent_raw {
+            Some(raw) => {
+                let dir = current.parent().unwrap_or(Path::new("."));
+                let resolved = resolve_path(&raw, home, dir);
+                let parent_canon = std::fs::canonicalize(&resolved).map_err(|e| {
+                    Error::Load(format!(
+                        "{} ({} config): parent `{}` cannot be resolved (resolved to {}: {e}) — an explicitly named parent must exist and be readable, unlike the absent base layer (docs/design/config.md D29)",
+                        current.display(),
+                        layer,
+                        raw,
+                        resolved.display()
+                    ))
+                })?;
+                if let Some(root) = &repo_canon {
+                    if parent_canon.starts_with(root) {
+                        return Err(Error::Load(format!(
+                            "{} ({} config): parent {} is inside the repository {} — the sandbox can write the repo, so repo content must not decide the configuration (docs/design/config.md D3, D29)",
+                            current.display(),
+                            layer,
+                            parent_canon.display(),
+                            root.display()
+                        )));
+                    }
+                }
+                current = parent_canon;
+            }
+            None => break,
+        }
+    }
+    // The walk collected child -> ancestor; the LOAD order is the
+    // reverse, and the fold must follow the load order.
+    walk.reverse();
+    let top = walk.last().expect("start exists").1.clone();
+    let parents = walk[..walk.len() - 1]
+        .iter()
+        .map(|(_, p)| p.clone())
+        .collect();
+    let files = walk
+        .iter()
+        .map(|(cfg, p)| (p.clone(), cfg.clone()))
+        .collect();
+    let mut iter = walk.into_iter();
+    let (mut folded, mut earlier_file) = iter.next().expect("start exists");
+    for (cfg, file) in iter {
+        folded = fold_two(folded, cfg, &earlier_file, &file)?;
+        earlier_file = file;
+    }
+    Ok(ChainLoaded {
+        config: folded,
+        top,
+        parents,
+        files,
+    })
+}
+
+/// The user config path (docs/design/config.md D6): `$XDG_CONFIG_HOME` if
+/// set (a non-absolute value is treated as unset, per the XDG base-dir
+/// spec), otherwise `~/.config`.
+///
+/// Public because [`load_layers`] is not the only reader: `mysbx init`
+/// copies the user layer's `multiplexer` into the sidecar template
+/// (config.md D17) and must resolve the very same path — a second,
+/// hand-written `$XDG_CONFIG_HOME` fallback would be a bug waiting to
+/// diverge.
+pub fn user_config_path(home: &Path, xdg_config_home: Option<&str>) -> PathBuf {
+    match xdg_config_home {
+        Some(x) if !x.is_empty() && Path::new(x).is_absolute() => {
+            Path::new(x).join("mysbx").join("config.toml")
+        }
+        _ => home.join(".config").join("mysbx").join("config.toml"),
+    }
+}
+
+/// Load one layer; an absent file yields the all-defaults config. Any
+/// other I/O error, and any schema or TOML error, is a hard error that
+/// names the file.
+fn load_optional(path: &Path, layer: &str) -> Result<Config, Error> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Config::parse(&text)
+            .map_err(|e| Error::Load(format!("{} ({} config): {e}", path.display(), layer))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(e) => Err(Error::Load(format!(
+            "{} ({} config): cannot read: {e}",
+            path.display(),
+            layer
+        ))),
+    }
+}
+
+/// Resolve one `[[mounts]]` path as written into an absolute host path
+/// (docs/design/config.md D8):
+///
+/// - `~/…` → against `home` (the invoking user's home; both layers see
+///   the same one),
+/// - relative → against `config_dir`, the directory of the config file
+///   that declared the path,
+/// - absolute → unchanged.
+///
+/// The result is not canonicalized yet (`..` and symlinks survive); that
+/// is the caller's next step.
+fn resolve_path(raw: &str, home: &Path, config_dir: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        // `~/` alone cannot occur: the parser rejects every `~` spelling
+        // but the `~/` prefix (config.rs).
+        home.join(rest)
+    } else if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        config_dir.join(raw)
+    }
+}
+
+/// Resolve and canonicalize every `[[mounts]]` path of one layer,
+/// eagerly, failing on a missing path (docs/design/config.md D8); the
+/// error points at the file that wrote the path, so it is produced
+/// before the merge starts.
+///
+/// Relative paths resolve against `file`'s own directory — the per-layer
+/// rule: the sidecar's `../secrets` is relative to `<repo>.mysbx/`, never
+/// to the user config's directory.
+///
+/// `dest` is deliberately NOT canonicalized: it is an in-sandbox path,
+/// so canonicalizing it against the host filesystem would be wrong. Do
+/// not "fix" this.
+fn canonicalize_layer(
+    cfg: &Config,
+    file: &Path,
+    home: &Path,
+) -> Result<Vec<(PathBuf, Mount)>, Error> {
+    let config_dir = file.parent().unwrap_or(Path::new("."));
+    cfg.mounts
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let resolved = resolve_path(&m.path, home, config_dir);
+            let canon = std::fs::canonicalize(&resolved).map_err(|e| Error::Canonicalize {
+                file: file.to_owned(),
+                key: format!("[[mounts]] #{}", i + 1),
+                raw: m.path.clone(),
+                path: resolved.clone(),
+                source: e.to_string(),
+            })?;
+            // The source KIND travels with the canonicalized path (bd
+            // myconfig-2pv): directory versus single file decides the
+            // nono grant flag later. Symlinks are already resolved by
+            // the canonicalize, so metadata reports the real target's
+            // kind — a mount never grants a thing it does not bind.
+            let file = std::fs::symlink_metadata(&canon)
+                .map(|md| !md.is_dir())
+                .unwrap_or(false);
+            let mut m = m.clone();
+            m.file = file;
+            Ok((canon, m))
+        })
+        .collect()
+}
+
+/// Resolve and canonicalize one layer's `git-dirs` approval entries
+/// (review-2 item 1) — same D8 treatment as `[[mounts]]` paths: `~/…`
+/// expands against `home`, relative resolves against the config file's
+/// own directory, and a path that does not resolve is a hard error
+/// naming the file that wrote it.
+fn canonicalize_git_dirs(cfg: &Config, file: &Path, home: &Path) -> Result<Vec<PathBuf>, Error> {
+    let config_dir = file.parent().unwrap_or(Path::new("."));
+    cfg.git_dirs
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| {
+            let resolved = resolve_path(raw, home, config_dir);
+            std::fs::canonicalize(&resolved).map_err(|e| Error::Canonicalize {
+                file: file.to_owned(),
+                key: format!("git-dirs #{}", i + 1),
+                raw: raw.clone(),
+                path: resolved.clone(),
+                source: e.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Merge the two loaded layers (docs/design/config.md D6, D7).
+///
+/// `user_file` and `sidecar_file` are the paths the configs were loaded
+/// from; they appear in every violation message so the user can see which
+/// file to fix.
+///
+/// Either file may be absent (then that layer contributes nothing) —
+/// absence was already turned into the empty default layer by
+/// `load_layers`. An absent user config is NOT a restriction on the
+/// sidecar: the sidecar declares its mounts by itself (D7).
+///
+/// `home` is the invoking user's home, used to expand `~/…` paths in
+/// *both* layers; relative paths resolve against each layer's own config
+/// file directory (see the module docs).
+pub fn merge(
+    user: Config,
+    sidecar: Config,
+    user_file: &Path,
+    sidecar_file: &Path,
+    home: &Path,
+) -> Result<Merged, Error> {
+    // D8: resolve and canonicalize every path eagerly, before the merge,
+    // so error messages point at the layer that wrote the path, and so
+    // what is stored is the real target of a `~/`, `../` or symlinked
+    // spelling.
+    let user_canon = canonicalize_layer(&user, user_file, home)?;
+    let sidecar_canon = canonicalize_layer(&sidecar, sidecar_file, home)?;
+    let approved_git_dirs = canonicalize_git_dirs(&user, user_file, home)?
+        .into_iter()
+        .chain(canonicalize_git_dirs(&sidecar, sidecar_file, home)?)
+        .collect::<Vec<PathBuf>>();
+
+    // Review-3 item 4: the host home is not mounted — not whole, not
+    // through an ancestor. `HOME` inside the sandbox is a fresh tmpfs
+    // and the report literally says the host home is not mounted
+    // (config.md D14); a `path = "~/"` (or a source containing the
+    // home, like `/home`) would make that claim false in either
+    // layer — this runs on BOTH layers, because a user-config entry
+    // is just as capable of breaking the report's truth as a sidecar
+    // one. The comparison must be canonicalized on BOTH sides: the
+    // caller passes the raw `$HOME` value, which may be a symlink
+    // (`/var/usrhome` → `/home/mhuber`), while a `~/` source
+    // canonicalizes to the real directory — comparing against the
+    // raw value would let a whole-home grant slip past. If `home`
+    // itself cannot be canonicalized (a stale `$HOME`), compare
+    // against the raw value: the sources are canonical either way, so
+    // only the exotic symlinked-home case narrows, never widens.
+    let home_canon = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    for (canon, _m) in user_canon.iter().chain(sidecar_canon.iter()) {
+        check_home_exposure(canon, &home_canon)?;
+    }
+
+    // network (docs/design/config.md D20; the `public` value, bd
+    // myconfig-fvi, sits in the order's middle): ONE key with four
+    // values ordered `none < proxy-only < public < shared`. The merge takes the
+    // STRICTER explicit value — a layer may tighten, never widen. A
+    // sidecar wider than the user layer is the `NetworkUpgrade` hard
+    // error (the same shape the old bool's re-enable was). A layer
+    // that does not mention `network` decided nothing (`None`), so the
+    // shared default is applied AFTER the layers, never inside one.
+    if let (Some(user_net), Some(sidecar_net)) = (user.network, sidecar.network) {
+        if sidecar_net > user_net {
+            return Err(Error::NetworkUpgrade {
+                message: format!(
+                    "{}: network = \"{}\" widens the network the user config {} set to \"{}\" — the sidecar may tighten the network, never widen it (docs/design/config.md D20)",
+                    sidecar_file.display(),
+                    sidecar_net,
+                    user_file.display(),
+                    user_net,
+                ),
+            });
+        }
+    }
+    let network = match (user.network, sidecar.network) {
+        (None, None) => Network::Shared,
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        // The stricter (lower-ordered) value wins; equal values agree.
+        (Some(a), Some(b)) => a.min(b),
+    };
+
+    // nested-virt (docs/design/config.md D27): the SAME layer rule as
+    // `network` — a user-config `false` is a host-wide deny the
+    // sidecar cannot lift (re-enabling is the NestedVirtUpgrade hard
+    // error), an omitted layer decided nothing, and otherwise either
+    // layer may enable it. The off-by-default of D27 applies AFTER the
+    // layers, never inside one — exactly like `network`'s shared.
+    if user.nested_virt == Some(false) && sidecar.nested_virt == Some(true) {
+        return Err(Error::NestedVirtUpgrade {
+            message: format!(
+                "{}: nested-virt = true re-enables the nested virtualization the user \
+                 config {} denied with `nested-virt = false` — the sidecar may deny it, \
+                 never re-enable it (docs/design/config.md D27)",
+                sidecar_file.display(),
+                user_file.display(),
+            ),
+        });
+    }
+    let nested_virt = match (user.nested_virt, sidecar.nested_virt) {
+        (Some(true), _) | (_, Some(true)) => true,
+        _ => false,
+    };
+
+    // env: sidecar-only keys pass through, user-set keys must not be
+    // overridden — the asymmetry is deliberate (see module docs).
+    let mut env = BTreeMap::new();
+    for (key, value) in &user.env {
+        env.insert(key.clone(), value.clone());
+    }
+
+    // nix: the same asymmetry as env (D7) — the sidecar may
+    // introduce settings, it must not override user-set ones.
+    let mut nix = BTreeMap::new();
+    for (key, value) in &user.nix {
+        nix.insert(key.clone(), value.clone());
+    }
+    for (key, value) in &sidecar.nix {
+        if let Some(user_value) = user.nix.get(key) {
+            return Err(Error::EnvOverride {
+                key: format!("nix.{key}"),
+                message: format!(
+                    "{}: [nix] {} = {:?} overrides the user config {}, which sets it to {:?} — the sidecar may introduce new settings but must not override user-set ones (docs/design/config.md D7)",
+                    sidecar_file.display(),
+                    key,
+                    value,
+                    user_file.display(),
+                    user_value,
+                ),
+            });
+        }
+        nix.insert(key.clone(), value.clone());
+    }
+    for (key, value) in &sidecar.env {
+        if let Some(user_value) = user.env.get(key) {
+            return Err(Error::EnvOverride {
+                key: key.clone(),
+                message: format!(
+                    "{}: [env] {} = {:?} overrides the user config {}, which sets it to {:?} — the sidecar may introduce new variables but must not override user-set ones (docs/design/config.md D7)",
+                    sidecar_file.display(),
+                    key,
+                    value,
+                    user_file.display(),
+                    user_value,
+                ),
+            });
+        }
+        env.insert(key.clone(), value.clone());
+    }
+
+    // nix: the same asymmetry as env (D7) — the sidecar may
+    // introduce settings, it must not override user-set ones.
+    let mut nix = BTreeMap::new();
+    for (key, value) in &user.nix {
+        nix.insert(key.clone(), value.clone());
+    }
+    for (key, value) in &sidecar.nix {
+        if let Some(user_value) = user.nix.get(key) {
+            return Err(Error::EnvOverride {
+                key: format!("nix.{key}"),
+                message: format!(
+                    "{}: [nix] {} = {:?} overrides the user config {}, which sets it to {:?} — the sidecar may introduce new settings but must not override user-set ones (docs/design/config.md D7)",
+                    sidecar_file.display(),
+                    key,
+                    value,
+                    user_file.display(),
+                    user_value,
+                ),
+            });
+        }
+        nix.insert(key.clone(), value.clone());
+    }
+
+    // mounts: both layers declare directly (D7 — the sidecar is
+    // trusted), so they simply concatenate. Mount order is argv order;
+    // user mounts keep their order and the sidecar mounts follow in the
+    // sidecar's order — no sorting, no deduplication, so when both
+    // layers name the same path the later (sidecar) bind wins inside
+    // the sandbox. All stored paths are the canonicalized ones (D8):
+    // what gets mounted is what the path resolves to.
+    let mounts: Vec<Mount> = user_canon
+        .iter()
+        .chain(sidecar_canon.iter())
+        .map(|(canon, m)| Mount {
+            path: canon.to_string_lossy().into_owned(),
+            dest: m.dest.clone(),
+            mode: m.mode,
+            file: m.file,
+        })
+        .collect();
+
+    // state-dirs (D15): both layers declare, the lists concatenate —
+    // but unlike mounts a repeated entry is NOT two binds: the two
+    // binds would target the same sidecar directory twice, and a
+    // later one could only win with a different (host) source that
+    // the schema makes impossible. Duplicates are therefore dropped,
+    // keeping the FIRST occurrence so the declaration order stays
+    // visible; the entries carry no host paths, so nothing needs
+    // canonicalization (the parser rejected every ambiguous spelling).
+    let state_dirs: Vec<String> = {
+        let mut seen: Vec<&str> = Vec::new();
+        user.state_dirs
+            .iter()
+            .chain(sidecar.state_dirs.iter())
+            .filter(|e| {
+                if seen.contains(&e.as_str()) {
+                    false
+                } else {
+                    seen.push(e.as_str());
+                    true
+                }
+            })
+            .cloned()
+            .collect()
+    };
+
+    // forward-env: both layers declare, the lists concatenate like
+    // state-dirs — user layer first, duplicates dropped keeping the
+    // first occurrence. The entries are environment variable NAMES,
+    // not paths and not values: nothing resolves against the host
+    // here, and the values are read from the host environment only
+    // at launch time (`collect_host_env`, lib.rs). The merged list
+    // CONCATENATES onto the built-in default (`FORWARDED_ENV_VARS`,
+    // lib.rs) — additive like `state-dirs`, never a replacement.
+    let forward_env: Vec<String> = {
+        let mut seen: Vec<&str> = Vec::new();
+        user.forward_env
+            .iter()
+            .chain(sidecar.forward_env.iter())
+            .filter(|e| {
+                if seen.contains(&e.as_str()) {
+                    false
+                } else {
+                    seen.push(e.as_str());
+                    true
+                }
+            })
+            .cloned()
+            .collect()
+    };
+
+    // allow-domains / connect-ports / listen-ports (bd
+    // myconfig-mo3.1): both layers declare, the lists concatenate
+    // user layer first and deduplicate keeping the FIRST occurrence —
+    // the same seen-filter as `state-dirs`/`forward-env`. Domains
+    // dedupe by exact string, ports numerically. Backend-agnostic:
+    // enforcement (or the refusal of a backend that cannot enforce
+    // the policy) happens in the pipeline, not in the merge.
+    let allow_domains: Vec<String> = {
+        let mut seen: Vec<&str> = Vec::new();
+        user.allow_domains
+            .iter()
+            .chain(sidecar.allow_domains.iter())
+            .filter(|e| {
+                if seen.contains(&e.as_str()) {
+                    false
+                } else {
+                    seen.push(e.as_str());
+                    true
+                }
+            })
+            .cloned()
+            .collect()
+    };
+    let dedupe_ports = |user: &[u16], sidecar: &[u16]| -> Vec<u16> {
+        let mut seen: Vec<u16> = Vec::new();
+        user.iter()
+            .chain(sidecar.iter())
+            .filter(|p| {
+                if seen.contains(p) {
+                    false
+                } else {
+                    seen.push(**p);
+                    true
+                }
+            })
+            .copied()
+            .collect()
+    };
+    let connect_ports = dedupe_ports(&user.connect_ports, &sidecar.connect_ports);
+    let listen_ports = dedupe_ports(&user.listen_ports, &sidecar.listen_ports);
+
+    // host-services (docs/design/config.md D34, bd myconfig-db56): the
+    // D15 rule — user layer first, sidecar adds, dedupe by NAME
+    // keeping the first occurrence. A name in BOTH layers with
+    // different ports is a REFUSAL, not a first-win: the disagreement
+    // is between two trusted layers over one selector, and either
+    // resolution would silently drop a row the operator wrote.
+    let host_services = merge_host_services(&user.host_services, &sidecar.host_services)?;
+
+    Ok(Merged {
+        backend: sidecar.backend.or(user.backend),
+        network,
+        nested_virt,
+        // multiplexer (D17): the later layer wins where it decided,
+        // exactly like `backend` — the key selects the interactive
+        // payload from mysbx's own closure and exposes nothing of the
+        // host, so it needs neither the network's narrow-only rule nor
+        // the `[env]` override refusal. The plain shell when neither
+        // layer said anything.
+        multiplexer: sidecar
+            .multiplexer
+            .or(user.multiplexer)
+            .unwrap_or(Multiplexer::None),
+        // display (D18): the later layer wins where it decided, like
+        // `backend` and `multiplexer` — the channel is waypipe-
+        // controlled on both ends, so the key needs no narrowing rule.
+        // Headless (`off`) when neither layer said anything.
+        display: sidecar.display.or(user.display).unwrap_or(Display::Off),
+        mounts,
+        env,
+        nix,
+        git_dirs: approved_git_dirs,
+        state_dirs,
+        forward_env,
+        allow_domains,
+        connect_ports,
+        listen_ports,
+        host_services,
+        // Resource limits (D23): the later layer wins, like
+        // `multiplexer`.
+        memory: sidecar.memory.or(user.memory),
+        scratch_size: sidecar.scratch_size.or(user.scratch_size),
+        cpus: sidecar.cpus.or(user.cpus),
+        pids_limit: sidecar.pids_limit.or(user.pids_limit),
+        // store (docs/design/guest-store.md): the later layer wins,
+        // like `multiplexer` — the key selects a store mysbx itself
+        // builds (or the shared host store) and adds no host access,
+        // so it needs no narrowing rule. `None` when neither layer
+        // decided: the built-in default is resolved per run
+        // (`Merged::resolved_store`), backend- and pin-shaped.
+        store: sidecar.store.or(user.store),
+        // profile (config.md D30): the later layer wins where it
+        // decided, like `backend` — the key names a launcher, not
+        // an access grant, so a disagreement is resolved (sidecar
+        // wins), never refused.
+        profile: sidecar.profile.or(user.profile),
+        // default-agent (config.md D32): the later layer wins where it
+        // decided, like `multiplexer` — the key names an agent of the
+        // pinned registry (`MYSBX_AGENT_NAMES`/`MYSBX_AGENTS_FILE`),
+        // never a command, so the sidecar wins when both layers
+        // decide and `None` (no agent) when neither does. The CLI
+        // resolves the kind against the pin at run time.
+        default_agent: sidecar.default_agent.or(user.default_agent),
+    })
+}
+
+/// Resolve, canonicalize and validate one host path of a run flag
+/// (`--ro <path>` / `--rw <path>`, cli.md D16): the same D8 treatment
+/// a `[[mounts]]` path gets — `~/…` expands against `home`, a relative
+/// path resolves against `cwd` (the directory the operator typed
+/// the command in; a config file resolves against its own directory,
+/// and the command line's "own directory" is the cwd), and the result
+/// must exist and canonicalize. `key` is the flag spelling used in
+/// the error message.
+/// The home-exposure refusal (review-3 item 4) applies to the command
+/// line exactly as it applies to either config layer: a flag that
+/// re-exposes the host home would falsify the same report line.
+pub fn resolve_cli_path(raw: &str, flag: &str, home: &Path, cwd: &Path) -> Result<PathBuf, Error> {
+    let resolved = if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        cwd.join(raw)
+    };
+    let canon = std::fs::canonicalize(&resolved).map_err(|e| Error::Canonicalize {
+        file: cwd.to_owned(),
+        key: flag.to_owned(),
+        raw: raw.to_owned(),
+        path: resolved.clone(),
+        source: e.to_string(),
+    })?;
+    let home_canon = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    check_home_exposure(&canon, &home_canon)?;
+    Ok(canon)
+}
+
+/// The home-exposure refusal shared by the merge and [`resolve_cli_path`]:
+/// a mount source may neither be the invoking user's home directory nor
+/// contain it (review-3 item 4, config.md D14). `home_canon` must be
+/// canonicalized (or the raw value when that failed — see `merge`).
+fn check_home_exposure(source: &Path, home_canon: &Path) -> Result<(), Error> {
+    if source == home_canon {
+        return Err(Error::HomeExposed {
+            source: source.to_path_buf(),
+            relation: HomeRelation::Equal,
+        });
+    }
+    if home_canon.starts_with(source) {
+        return Err(Error::HomeExposed {
+            source: source.to_path_buf(),
+            relation: HomeRelation::Contains,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Network;
+    use crate::config::{Config, Mode};
+
+    /// A fresh temporary directory per test; hand-rolled, the crate has
+    /// no dependencies.
+    fn tmpdir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("mysbx-merge-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn cfg(toml: &str) -> Config {
+        Config::parse(toml).unwrap()
+    }
+
+    /// Display-only file names for the error-message assertions; the
+    /// tests call `merge` on parsed configs, not on real files.
+    fn user_file() -> PathBuf {
+        PathBuf::from("/tmp/fake-user-config.toml")
+    }
+
+    fn sidecar_file() -> PathBuf {
+        PathBuf::from("/tmp/fake-repo.mysbx/config.toml")
+    }
+
+    /// The home for tests whose paths are all absolute: `~/` expansion
+    /// must not be reachable there, so a path that does not exist makes
+    /// an accidental expansion fail loudly.
+    fn no_home() -> PathBuf {
+        PathBuf::from("/nonexistent-home")
+    }
+
+    /// Build real directories under `base` (so canonicalization works)
+    /// and return their canonical paths.
+    fn dir(base: &Path, parts: &[&str]) -> PathBuf {
+        let mut p = base.to_owned();
+        for part in parts {
+            p = p.join(part);
+            std::fs::create_dir_all(&p).unwrap();
+        }
+        std::fs::canonicalize(&p).unwrap()
+    }
+
+    fn mount_toml(p: &Path, mode: &str) -> String {
+        format!(
+            "[[mounts]]\npath = \"{}\"\nmode = \"{mode}\"\n",
+            p.display()
+        )
+    }
+
+    #[test]
+    fn user_layer_path_failure_names_the_user_config() {
+        // Eager canonicalization (D8) runs for the user layer itself: a
+        // granted path that does not exist must fail with the USER config
+        // named, before the merge even looks at the sidecar.
+        let base = tmpdir("user-canon-fail");
+        let ghost = base.join("does-not-exist");
+        let e = merge(
+            cfg(&mount_toml(&ghost, "ro")),
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap_err();
+        match e {
+            Error::Canonicalize {
+                ref file, ref path, ..
+            } => {
+                assert_eq!(file, &user_file());
+                assert_eq!(path, &ghost);
+            }
+            other => panic!("wrong error: {other}"),
+        }
+        assert!(e.to_string().contains("fake-user-config.toml"), "{e}");
+    }
+
+    #[test]
+    fn sidecar_path_failure_names_the_sidecar() {
+        // The layer that wrote a broken path is the layer that gets
+        // blamed (D8); the merge never starts.
+        let base = tmpdir("sidecar-canon-fail");
+        let good = dir(&base, &["granted"]);
+        let ghost = base.join("missing");
+        let u = cfg(&mount_toml(&good, "rw"));
+        let s = cfg(&mount_toml(&ghost, "ro"));
+        let e = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap_err();
+        match e {
+            Error::Canonicalize {
+                ref file, ref path, ..
+            } => {
+                assert_eq!(file, &sidecar_file());
+                assert_eq!(path, &ghost);
+            }
+            other => panic!("wrong error: {other}"),
+        }
+        assert!(e.to_string().contains("config.toml"), "{e}");
+        assert!(!e.to_string().contains("not at or below"), "{e}");
+    }
+
+    #[test]
+    fn identical_mount_in_both_layers_is_kept_twice() {
+        // No deduplication: the same path in both layers is two binds,
+        // in layer order (the later one wins inside the sandbox).
+        let base = tmpdir("identical");
+        let granted = dir(&base, &["some", "path"]);
+        let u = cfg(&mount_toml(&granted, "rw"));
+        let s = cfg(&mount_toml(&granted, "rw"));
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert!(merged
+            .mounts
+            .iter()
+            .all(|x| x.path == granted.to_string_lossy() && x.mode == Mode::Rw));
+    }
+
+    #[test]
+    fn unrelated_sidecar_mounts_are_accepted() {
+        // The trust change (D7): a sidecar mount needs no covering user
+        // entry. Neither a sibling of a user mount nor a path in a
+        // completely different tree is special — both are mounted.
+        let base = tmpdir("unrelated");
+        let user_mount = dir(&base, &["user-tree"]);
+        let sibling = dir(&base, &["abc"]);
+        let elsewhere = dir(&base, &["far", "away"]);
+
+        let u = cfg(&mount_toml(&user_mount, "rw"));
+        let stoml = mount_toml(&sibling, "ro") + &mount_toml(&elsewhere, "rw");
+        let merged = merge(u, cfg(&stoml), &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.mounts.len(), 3);
+        assert_eq!(merged.mounts[1].path, sibling.to_string_lossy());
+        assert_eq!(merged.mounts[1].mode, Mode::Ro);
+        assert_eq!(merged.mounts[2].path, elsewhere.to_string_lossy());
+        assert_eq!(merged.mounts[2].mode, Mode::Rw);
+    }
+
+    #[test]
+    fn deep_subpath_accepted() {
+        let base = tmpdir("deep");
+        let outer = dir(&base, &["home", "user"]);
+        let deep = dir(&outer, &["data", "sub"]);
+        let u = cfg(&mount_toml(&outer, "rw"));
+        let s = cfg(&mount_toml(&deep, "ro"));
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.mounts[1].path, deep.to_string_lossy());
+        assert_eq!(merged.mounts[1].mode, Mode::Ro);
+    }
+
+    #[test]
+    fn sidecar_rw_needs_no_user_entry() {
+        // The strongest form of the trust change: a sidecar `rw` mount
+        // of a path the user config never mentions (not even ro) is a
+        // valid configuration, not an "upgrade".
+        let base = tmpdir("sidecar-rw");
+        let readonly = dir(&base, &["ro-tree"]);
+        let below = dir(&readonly, &["sub"]);
+
+        let u = cfg(&mount_toml(&readonly, "ro"));
+        let s = cfg(&mount_toml(&below, "rw"));
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.mounts[0].mode, Mode::Ro);
+        assert_eq!(merged.mounts[1].mode, Mode::Rw);
+        assert_eq!(merged.mounts[1].path, below.to_string_lossy());
+    }
+
+    #[test]
+    fn sidecar_ro_under_a_user_rw_mount_is_accepted() {
+        let base = tmpdir("downgrade");
+        let outer = dir(&base, &["outer"]);
+        let below = dir(&outer, &["sub"]);
+
+        let u = cfg(&mount_toml(&outer, "rw"));
+        let s = cfg(&mount_toml(&below, "ro"));
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.mounts[0].mode, Mode::Rw);
+        assert_eq!(merged.mounts[1].mode, Mode::Ro);
+        assert_eq!(merged.mounts[1].path, below.to_string_lossy());
+    }
+
+    #[test]
+    fn sidecar_only_env_accepted() {
+        // The deliberate asymmetry: the sidecar may introduce new
+        // variables the user config never mentions.
+        let mut u = Config::default();
+        u.env.insert("USER_ONLY".to_owned(), "u".to_owned());
+        let s = cfg("[env]\nSIDECAR_NEW = \"invented\"\n");
+
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.env.len(), 2);
+        assert_eq!(merged.env.get("SIDECAR_NEW").unwrap(), "invented");
+        assert_eq!(merged.env.get("USER_ONLY").unwrap(), "u");
+    }
+
+    #[test]
+    fn nix_settings_merge_and_the_sidecar_cannot_override() {
+        // The [nix] table (bd myconfig-j23): the same D7 asymmetry as
+        // [env] — the sidecar introduces, it must not override.
+        let mut u = Config::default();
+        u.nix.insert(
+            "experimental-features".to_owned(),
+            "nix-command flakes".to_owned(),
+        );
+        let s = cfg("[nix]\nsandbox = \"false\"\n");
+        let m = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(m.nix.len(), 2);
+        assert_eq!(m.nix["sandbox"], "false");
+
+        // the override refusal, with the [nix] spelling in the message
+        let mut u = Config::default();
+        u.nix.insert("sandbox".to_owned(), "true".to_owned());
+        let s = cfg("[nix]\nsandbox = \"false\"\n");
+        let e = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap_err();
+        match e {
+            Error::EnvOverride { ref key, .. } => assert_eq!(key, "nix.sandbox"),
+            other => panic!("wrong error: {other}"),
+        }
+    }
+
+    #[test]
+    fn nix_config_renders_setting_lines_and_none_when_empty() {
+        let mut u = Config::default();
+        u.nix.insert(
+            "experimental-features".to_owned(),
+            "nix-command flakes".to_owned(),
+        );
+        u.nix.insert("build-users-group".to_owned(), String::new());
+        let m = merge(
+            u,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(
+            m.nix_config(),
+            Some("build-users-group = \nexperimental-features = nix-command flakes".to_owned())
+        );
+        // no [nix] entries at all: no NIX_CONFIG, nix runs on defaults
+        let m = merge(
+            Config::default(),
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(m.nix_config(), None);
+    }
+
+    #[test]
+    fn env_override_rejected() {
+        let mut u = Config::default();
+        u.env.insert("EDITOR".to_owned(), "system-nvim".to_owned());
+        let s = cfg("[env]\nEDITOR = \"repo-nvim\"\n");
+
+        let e = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap_err();
+        match e {
+            Error::EnvOverride { ref key, .. } => assert_eq!(key, "EDITOR"),
+            other => panic!("wrong error: {other}"),
+        }
+        let msg = e.to_string();
+        assert!(msg.contains("config.toml"), "{msg}");
+        assert!(msg.contains("fake-user-config.toml"), "{msg}");
+        assert!(msg.contains("must not override"), "{msg}");
+    }
+
+    #[test]
+    fn network_upgrade_rejected() {
+        use crate::config::Network;
+        let mut u = Config::default();
+        u.network = Some(Network::None);
+        let mut s = Config::default();
+        s.network = Some(Network::Shared); // the sidecar widens: hard error
+
+        let e = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap_err();
+        assert!(matches!(e, Error::NetworkUpgrade { .. }), "{e}");
+        let msg = e.to_string();
+        assert!(msg.contains("network"), "{msg}");
+        assert!(msg.contains("fake-user-config.toml"), "{msg}");
+        assert!(msg.contains("config.toml"), "{msg}");
+    }
+
+    #[test]
+    fn nested_virt_upgrade_rejected() {
+        // D27's narrowing rule, the network twin: a user-config `false`
+        // is a host-wide deny the sidecar cannot lift.
+        let mut u = Config::default();
+        u.nested_virt = Some(false);
+        let mut s = Config::default();
+        s.nested_virt = Some(true);
+        let e = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap_err();
+        assert!(matches!(e, Error::NestedVirtUpgrade { .. }), "{e}");
+        let msg = e.to_string();
+        assert!(msg.contains("nested-virt"), "{msg}");
+        assert!(msg.contains("D27"), "{msg}");
+    }
+
+    #[test]
+    fn nested_virt_merge_table_and_default_off() {
+        // The explicit table: any true enables, only explicit falses
+        // keep it off, and both layers silent default to false (D27).
+        let merged = merge(
+            Config::default(),
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(!merged.nested_virt, "off by default");
+
+        let mut u = Config::default();
+        u.nested_virt = Some(true);
+        let merged = merge(
+            u,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.nested_virt, "a user-config true enables");
+
+        let mut s = Config::default();
+        s.nested_virt = Some(true);
+        let merged = merge(
+            Config::default(),
+            s,
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.nested_virt, "a sidecar true enables (no user deny)");
+
+        let mut u = Config::default();
+        u.nested_virt = Some(false);
+        let merged = merge(
+            u,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(!merged.nested_virt, "a user-config false stays off");
+
+        // An omitted sidecar is not an explicit anything (the network
+        // lesson): a user deny survives a silent sidecar untouched.
+        let mut u = Config::default();
+        u.nested_virt = Some(false);
+        let merged = merge(
+            u,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(!merged.nested_virt);
+    }
+
+    #[test]
+    fn omitted_sidecar_network_is_not_an_explicit_true() {
+        // The review-1 P1 case: a user config that denies plus a sidecar
+        // that says NOTHING (absent file, or a comment-only `init`
+        // config) must merge to denied — not trip the NetworkUpgrade
+        // guard, which the old bool-with-default-true layers did.
+        let mut u = Config::default();
+        u.network = Some(Network::None);
+        let merged = merge(
+            u.clone(),
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.network.is_none());
+
+        // Symmetric: a user config that says nothing plus an explicit
+        // sidecar deny is still a deny (D7: the sidecar may narrow).
+        let mut s = Config::default();
+        s.network = Some(Network::None);
+        let merged = merge(
+            Config::default(),
+            s,
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.network.is_none());
+    }
+
+    #[test]
+    fn omitted_network_in_both_layers_defaults_to_shared() {
+        // Neither layer mentions `network`: the shared-by-default of
+        // docs/plan.md applies — after the merge, not inside a layer.
+        let merged = merge(
+            Config::default(),
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.network.is_shared());
+
+        // And the fourth combination of the explicit table: both layers
+        // say `true` — shared, with the guard silent (nothing was
+        // re-enabled; the post-merge default already is `true`).
+        let mut u = Config::default();
+        u.network = Some(Network::Shared);
+        let mut s = Config::default();
+        s.network = Some(Network::Shared);
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert!(merged.network.is_shared());
+    }
+
+    #[test]
+    fn resource_limits_come_from_the_sidecar_else_the_user_layer() {
+        // config.md D23: like `multiplexer`, the sidecar wins per key.
+        let m = merge(
+            cfg("memory = \"8g\"\ncpus = 4\npids-limit = 100\nscratch-size = \"64g\"\n"),
+            cfg("memory = \"2g\"\nscratch-size = \"16g\"\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(m.memory.as_deref(), Some("2g"));
+        assert_eq!(m.cpus.as_deref(), Some("4"));
+        assert_eq!(m.pids_limit, Some(100));
+        assert_eq!(m.scratch_size.as_deref(), Some("16g"));
+        let none = merge(
+            Config::default(),
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(
+            (none.memory, none.cpus, none.pids_limit),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn the_multiplexer_defaults_to_none_and_the_sidecar_wins() {
+        // docs/design/config.md D17: the plain shell by default,
+        // either layer may decide, the sidecar wins when both do (like
+        // `backend`) — there is no narrowing rule, because the key
+        // grants no host access, it only selects the interactive
+        // payload.
+        let m = |u: Option<Multiplexer>, s: Option<Multiplexer>| {
+            let mut user = Config::default();
+            user.multiplexer = u;
+            let mut sidecar = Config::default();
+            sidecar.multiplexer = s;
+            merge(user, sidecar, &user_file(), &sidecar_file(), &no_home())
+                .unwrap()
+                .multiplexer
+        };
+        assert_eq!(m(None, None), Multiplexer::None);
+        assert_eq!(m(Some(Multiplexer::Workmux), None), Multiplexer::Workmux);
+        assert_eq!(m(None, Some(Multiplexer::Herdr)), Multiplexer::Herdr);
+        // The sidecar may pick another one for one repository, switch
+        // it off entirely, or ask for a session where the user config
+        // said nothing — every direction, no error.
+        assert_eq!(
+            m(Some(Multiplexer::Workmux), Some(Multiplexer::Aoe)),
+            Multiplexer::Aoe
+        );
+        assert_eq!(
+            m(Some(Multiplexer::Workmux), Some(Multiplexer::None)),
+            Multiplexer::None
+        );
+        assert_eq!(
+            m(Some(Multiplexer::None), Some(Multiplexer::Tmux)),
+            Multiplexer::Tmux
+        );
+    }
+
+    #[test]
+    fn the_default_agent_is_none_by_default_and_the_sidecar_wins() {
+        // config.md D32: no agent by default, either layer may decide
+        // the KIND, the sidecar wins when both do (like `multiplexer`)
+        // — there is no narrowing rule, because the key selects an
+        // agent of the pinned registry, never a command.
+        let m = |u: Option<&str>, s: Option<&str>| {
+            let mut user = Config::default();
+            user.default_agent = u.map(str::to_owned);
+            let mut sidecar = Config::default();
+            sidecar.default_agent = s.map(str::to_owned);
+            merge(user, sidecar, &user_file(), &sidecar_file(), &no_home())
+                .unwrap()
+                .default_agent
+        };
+        assert_eq!(m(None, None), None);
+        assert_eq!(m(Some("pi"), None).as_deref(), Some("pi"));
+        assert_eq!(m(None, Some("opencode")).as_deref(), Some("opencode"));
+        // The sidecar may pick another agent for one repository —
+        // every direction, no error.
+        assert_eq!(m(Some("pi"), Some("opencode")).as_deref(), Some("opencode"));
+    }
+
+    #[test]
+    fn the_display_defaults_to_off_and_the_sidecar_wins() {
+        // docs/design/config.md D18: headless by default, either layer
+        // may decide, the sidecar wins when both do (like `backend` and
+        // `multiplexer`) — no narrowing rule, because the channel the key
+        // selects is waypipe-controlled on both ends and exposes
+        // nothing else of the host.
+        let m = |u: Option<Display>, s: Option<Display>| {
+            let mut user = Config::default();
+            user.display = u;
+            let mut sidecar = Config::default();
+            sidecar.display = s;
+            merge(user, sidecar, &user_file(), &sidecar_file(), &no_home())
+                .unwrap()
+                .display
+        };
+        assert_eq!(m(None, None), Display::Off);
+        assert_eq!(m(Some(Display::Waypipe), None), Display::Waypipe);
+        assert_eq!(m(None, Some(Display::Waypipe)), Display::Waypipe);
+        // The sidecar may switch the display off again for one repo, or
+        // ask for one where the user config said nothing — every
+        // direction, no error.
+        assert_eq!(m(Some(Display::Waypipe), Some(Display::Off)), Display::Off);
+        assert_eq!(
+            m(Some(Display::Off), Some(Display::Waypipe)),
+            Display::Waypipe
+        );
+    }
+
+    #[test]
+    fn network_false_narrowing_accepted() {
+        let mut u = Config::default();
+        u.network = Some(Network::Shared);
+        let mut s = Config::default();
+        s.network = Some(Network::None);
+
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert!(merged.network.is_none());
+    }
+
+    /// Every (user, sidecar) pair of [`Network`] values: the merge
+    /// takes the STRICTER one, and a sidecar wider than the user value
+    /// is the `NetworkUpgrade` hard error (docs/design/config.md D20).
+    #[test]
+    fn the_network_merge_takes_the_stricter_value() {
+        use Network::{None as N, ProxyOnly as P, Shared as S};
+        // (user, sidecar) -> Ok(stricter) | Err(widening)
+        let cases = [
+            (N, N, Ok(N)),
+            (N, P, Err(())),
+            (N, S, Err(())),
+            (P, N, Ok(N)),
+            (P, P, Ok(P)),
+            (P, S, Err(())),
+            (S, N, Ok(N)),
+            (S, P, Ok(P)),
+            (S, S, Ok(S)),
+        ];
+        for (user, sidecar, want) in cases {
+            let mut u = Config::default();
+            u.network = Some(user);
+            let mut s = Config::default();
+            s.network = Some(sidecar);
+            let got = merge(u, s, &user_file(), &sidecar_file(), &no_home());
+            match want {
+                Ok(w) => {
+                    let merged = got.unwrap_or_else(|e| {
+                        panic!("{user:?} + {sidecar:?} must merge to {w:?}: {e}")
+                    });
+                    assert_eq!(
+                        merged.network, w,
+                        "{user:?} + {sidecar:?} must take the stricter value"
+                    );
+                }
+                Err(()) => {
+                    let e = got.err().unwrap_or_else(|| {
+                        panic!("{user:?} + {sidecar:?} widens and must be refused")
+                    });
+                    assert!(
+                        matches!(e, Error::NetworkUpgrade { .. }),
+                        "{user:?} + {sidecar:?}: {e}"
+                    );
+                    let msg = e.to_string();
+                    assert!(msg.contains(user.name()), "{msg}");
+                    assert!(msg.contains(sidecar.name()), "{msg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn network_false_in_both_stays_false() {
+        let mut u = Config::default();
+        u.network = Some(Network::None);
+        let mut s = Config::default();
+        s.network = Some(Network::None);
+
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert!(merged.network.is_none());
+    }
+
+    #[test]
+    fn missing_user_config_sidecar_mount_accepted() {
+        // The reported scenario: NO user config at all (the empty
+        // default layer), a sidecar that mounts an unrelated host
+        // directory ro. That is a valid configuration since D7 — the
+        // sidecar is trusted and declares mounts by itself.
+        let base = tmpdir("no-user");
+        let wanted = dir(&base, &["some", "data"]);
+
+        for mode in ["ro", "rw"] {
+            let merged = merge(
+                Config::default(),
+                cfg(&mount_toml(&wanted, mode)),
+                &user_file(),
+                &sidecar_file(),
+                &no_home(),
+            )
+            .unwrap();
+            assert_eq!(merged.mounts.len(), 1);
+            assert_eq!(merged.mounts[0].path, wanted.to_string_lossy());
+            assert_eq!(
+                merged.mounts[0].mode,
+                if mode == "ro" { Mode::Ro } else { Mode::Rw }
+            );
+        }
+    }
+
+    #[test]
+    fn missing_user_config_env_and_network_deny_allowed() {
+        // With an absent user config, env introduction and network denial
+        // stay allowed too — the empty user layer restricts nothing.
+        let mut s = Config::default();
+        s.network = Some(Network::None);
+        let merged = merge(
+            Config::default(),
+            cfg("[env]\nFOO = \"1\"\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.env.get("FOO").unwrap(), "1");
+
+        let merged = merge(
+            Config::default(),
+            s,
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.network.is_none());
+        assert!(merged.mounts.is_empty());
+    }
+
+    #[test]
+    fn a_symlinked_mount_path_is_stored_resolved() {
+        // D8: what is mounted is what the path RESOLVES to, in both
+        // layers. A symlink is followed before the path reaches
+        // `Merged`, so no later stage ever sees the link.
+        let base = tmpdir("symlink");
+        let real = dir(&base, &["real", "data"]);
+        let elsewhere = dir(&base, &["links"]);
+        let link = elsewhere.join("data-link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let u = cfg(&mount_toml(&link, "rw"));
+        let s = cfg(&mount_toml(&link, "ro"));
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.mounts[0].path, real.to_string_lossy());
+        assert_eq!(merged.mounts[1].path, real.to_string_lossy());
+    }
+
+    #[test]
+    fn mounts_keep_declaration_order() {
+        // Mount order is argv order; a later rw bind nested inside an
+        // earlier ro bind is a real pattern
+        // (../../../fns/bubblewrap-app.nix (as referenced by the spec) relies on it). No sorting, no
+        // deduplication.
+        let base = tmpdir("order");
+        let outer = dir(&base, &["outer"]);
+        let inner = dir(&outer, &["nested"]);
+
+        let u = cfg(&mount_toml(&outer, "rw"));
+        let s = cfg(&(mount_toml(&outer, "ro") + &mount_toml(&inner, "rw")));
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.mounts.len(), 3);
+        assert_eq!(merged.mounts[0].path, outer.to_string_lossy());
+        assert_eq!(merged.mounts[0].mode, Mode::Rw);
+        assert_eq!(merged.mounts[1].path, outer.to_string_lossy());
+        assert_eq!(merged.mounts[1].mode, Mode::Ro);
+        assert_eq!(merged.mounts[2].path, inner.to_string_lossy());
+        assert_eq!(merged.mounts[2].mode, Mode::Rw);
+    }
+
+    #[test]
+    fn backend_passes_through_from_either_layer() {
+        // Backend is not a widening concern (cli.md D7): whichever layer
+        // named one decides; when both do, the sidecar layer wins by
+        // layer precedence (D6: later layers override earlier ones).
+        let mut u = Config::default();
+        u.backend = Some("bubblewrap".to_owned());
+        let merged = merge(
+            u,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.backend.as_deref(), Some("bubblewrap"));
+
+        let mut s = Config::default();
+        s.backend = Some("qemu".to_owned());
+        let merged = merge(
+            Config::default(),
+            s,
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.backend.as_deref(), Some("qemu"));
+
+        let mut u = Config::default();
+        u.backend = Some("bubblewrap".to_owned());
+        let mut s = Config::default();
+        s.backend = Some("microvm".to_owned());
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.backend.as_deref(), Some("microvm"));
+    }
+
+    /// The env is process-global (cargo runs the unit tests in
+    /// threads): every `resolved_store` default test takes the lock
+    /// for its duration, the same serialization idiom doctor.rs's
+    /// `with_enabled_backends` uses, so a save/set/restore triple is
+    /// never interleaved with another test's.
+    static STORE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run `f` with `MYSBX_VM_STORE_DISK` set to `pinned`, restoring
+    /// the previous value afterwards.
+    fn with_store_disk_pin<T>(pinned: bool, f: impl FnOnce() -> T) -> T {
+        let _guard = STORE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os("MYSBX_VM_STORE_DISK");
+        if pinned {
+            unsafe { std::env::set_var("MYSBX_VM_STORE_DISK", "/synth/store-disk.img") };
+        } else {
+            unsafe { std::env::remove_var("MYSBX_VM_STORE_DISK") };
+        }
+        let out = f();
+        match old {
+            Some(x) => unsafe { std::env::set_var("MYSBX_VM_STORE_DISK", x) },
+            None => unsafe { std::env::remove_var("MYSBX_VM_STORE_DISK") },
+        }
+        out
+    }
+
+    #[test]
+    fn store_passes_through_from_either_layer() {
+        // Like `backend`: whichever layer decided wins, the sidecar
+        // over the user layer (D6) — never a default.
+        let mut u = Config::default();
+        u.store = Some(Store::Baked);
+        let merged = merge(
+            u,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.store, Some(Store::Baked));
+
+        let mut s = Config::default();
+        s.store = Some(Store::Host);
+        let mut u = Config::default();
+        u.store = Some(Store::Baked);
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.store, Some(Store::Host));
+    }
+
+    #[test]
+    fn resolved_store_defaults_baked_only_on_a_pinned_vm_run() {
+        // The built-in default (docs/design/guest-store.md): `baked`
+        // where the run can attach the disk — a VM backend on a host
+        // whose wrapper pins MYSBX_VM_STORE_DISK (the
+        // `vm.store.enable` wiring) — `host` everywhere else. A
+        // blanket `baked` would refuse every silent bubblewrap run on
+        // a pinned host (the lib.rs non-VM gate), so the backend and
+        // the pin are both load-bearing.
+        let vm = |backend: &str| {
+            let mut u = Config::default();
+            u.backend = Some(backend.to_owned());
+            merge(
+                u,
+                Config::default(),
+                &user_file(),
+                &sidecar_file(),
+                &no_home(),
+            )
+            .unwrap()
+        };
+        with_store_disk_pin(true, || {
+            assert!(vm("krun").resolved_store().is_baked());
+            assert!(vm("microvm-qemu").resolved_store().is_baked());
+            assert!(!vm("bubblewrap").resolved_store().is_baked());
+            assert!(!vm("podman-gvisor").resolved_store().is_baked());
+        });
+        with_store_disk_pin(false, || {
+            assert!(!vm("krun").resolved_store().is_baked());
+            assert!(!vm("microvm-qemu").resolved_store().is_baked());
+        });
+        // A layer decision bypasses the default entirely: `host` on a
+        // pinned VM run, `baked` on an unpinned bubblewrap merge (the
+        // lib.rs gate refuses the latter AT RUN TIME — resolved here
+        // it must not be silently flipped).
+        with_store_disk_pin(true, || {
+            let mut u = Config::default();
+            u.backend = Some("krun".to_owned());
+            u.store = Some(Store::Host);
+            let merged = merge(
+                u,
+                Config::default(),
+                &user_file(),
+                &sidecar_file(),
+                &no_home(),
+            )
+            .unwrap();
+            assert!(!merged.resolved_store().is_baked());
+        });
+        let mut u = Config::default();
+        u.store = Some(Store::Baked);
+        let merged = merge(
+            u,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.resolved_store().is_baked());
+    }
+
+    #[test]
+    fn load_layers_reads_both_files_and_merges() {
+        // End-to-end through `load_layers`: real files in a fake XDG
+        // home and sidecar, then merge.
+        let base = tmpdir("load-layers");
+        let home = dir(&base, &["home"]);
+        let xdg = dir(&base, &["xdg"]);
+        let granted = dir(&base, &["data"]);
+        let sd = dir(&base, &["fake-repo.mysbx"]);
+
+        std::fs::create_dir_all(xdg.join("mysbx")).unwrap();
+        std::fs::write(
+            xdg.join("mysbx").join("config.toml"),
+            format!("{}\n[env]\nEDITOR = \"nvim\"\n", mount_toml(&granted, "rw")),
+        )
+        .unwrap();
+        let below = dir(&granted, &["sub"]);
+        std::fs::write(
+            sd.join("config.toml"),
+            format!("{}\n[env]\nPROJECT = \"x\"\n", mount_toml(&below, "ro")),
+        )
+        .unwrap();
+
+        let layers = load_layers(&home, Some(&xdg.to_string_lossy()), &sd).unwrap();
+        assert_eq!(layers.user.1, xdg.join("mysbx").join("config.toml"));
+        assert_eq!(layers.sidecar.1, sd.join("config.toml"));
+        let merged = merge(
+            layers.user.0,
+            layers.sidecar.0,
+            &layers.user.1,
+            &layers.sidecar.1,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.env.len(), 2);
+        assert_eq!(merged.env.get("EDITOR").unwrap(), "nvim");
+        assert_eq!(merged.env.get("PROJECT").unwrap(), "x");
+        assert!(merged.network.is_shared());
+    }
+
+    #[test]
+    fn load_layers_missing_user_file_is_empty_layer() {
+        let base = tmpdir("load-missing-user");
+        let home = dir(&base, &["home"]);
+        let sd = dir(&base, &["fake-repo.mysbx"]);
+        std::fs::write(sd.join("config.toml"), "network = false\n").unwrap();
+
+        // No XDG_CONFIG_HOME: fall back to ~/.config/mysbx/config.toml,
+        // which does not exist here — the user layer is EMPTY, not an
+        // error.
+        let layers = load_layers(&home, None, &sd).unwrap();
+        assert_eq!(layers.user.0, Config::default());
+        assert_eq!(layers.sidecar.0.network, Some(Network::None));
+
+        // An XDG_CONFIG_HOME pointing at a directory without a mysbx
+        // config: also an empty user layer.
+        let layers =
+            load_layers(&home, Some(&home.join(".config").to_string_lossy()), &sd).unwrap();
+        assert_eq!(layers.user.0, Config::default());
+        assert_eq!(layers.sidecar.0.network, Some(Network::None));
+    }
+
+    #[test]
+    fn load_layers_missing_sidecar_file_is_empty_layer() {
+        // Item 2 guarantees the sidecar exists, but the
+        // absent-file-is-empty-layer rule is symmetric for both layers.
+        let base = tmpdir("load-missing-sidecar");
+        let home = dir(&base, &["home"]);
+        let xdg = dir(&base, &["xdg"]);
+        let sd = dir(&base, &["fake-repo.mysbx"]);
+
+        let layers = load_layers(&home, Some(&xdg.to_string_lossy()), &sd).unwrap();
+        assert_eq!(layers.user.0, Config::default());
+        assert_eq!(layers.sidecar.0, Config::default());
+    }
+
+    #[test]
+    fn load_layers_broken_user_file_is_a_hard_error() {
+        // "File absent" is an empty layer; "file present but broken" is
+        // not silent — it is a hard error naming the file.
+        let base = tmpdir("load-broken-user");
+        let home = dir(&base, &["home"]);
+        let xdg = dir(&base, &["xdg"]);
+        let sd = dir(&base, &["fake-repo.mysbx"]);
+        std::fs::create_dir_all(xdg.join("mysbx")).unwrap();
+        std::fs::write(xdg.join("mysbx").join("config.toml"), "unknown_key = 1\n").unwrap();
+
+        let e = load_layers(&home, Some(&xdg.to_string_lossy()), &sd).unwrap_err();
+        assert!(matches!(e, Error::Load(_)), "{e}");
+        assert!(e.to_string().contains("user config"), "{e}");
+        assert!(e.to_string().contains("config.toml"), "{e}");
+    }
+
+    #[test]
+    fn user_config_path_prefers_xdg() {
+        // $XDG_CONFIG_HOME set → $XDG_CONFIG_HOME/mysbx/config.toml.
+        assert_eq!(
+            user_config_path(Path::new("/home/u"), Some("/custom/xdg")),
+            PathBuf::from("/custom/xdg/mysbx/config.toml")
+        );
+        // Unset → ~/.config/mysbx/config.toml.
+        assert_eq!(
+            user_config_path(Path::new("/home/u"), None),
+            PathBuf::from("/home/u/.config/mysbx/config.toml")
+        );
+    }
+
+    #[test]
+    fn user_config_path_ignores_relative_xdg() {
+        // A non-absolute $XDG_CONFIG_HOME is treated as unset (XDG
+        // base-dir spec); a relative value would resolve the user
+        // config against the CWD, where nobody looks for it.
+        assert_eq!(
+            user_config_path(Path::new("/home/u"), Some("relative/dir")),
+            PathBuf::from("/home/u/.config/mysbx/config.toml")
+        );
+        assert_eq!(
+            user_config_path(Path::new("/home/u"), Some("")),
+            PathBuf::from("/home/u/.config/mysbx/config.toml")
+        );
+    }
+
+    #[test]
+    fn nested_mounts_of_both_layers_keep_their_modes() {
+        // No mode is derived from a surrounding entry any more (D7):
+        // each entry carries its own mode into argv, whatever encloses
+        // it in either layer. Order decides what wins in the sandbox.
+        let base = tmpdir("nested-modes");
+        let outer = dir(&base, &["outer"]);
+        let secret = dir(&outer, &["secret"]);
+        let sub = dir(&secret, &["sub"]);
+
+        let u = cfg(&format!(
+            "{}{}",
+            mount_toml(&outer, "rw"),
+            mount_toml(&secret, "ro")
+        ));
+        let merged = merge(
+            u,
+            cfg(&mount_toml(&sub, "rw")),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.mounts.len(), 3);
+        assert_eq!(merged.mounts[1].mode, Mode::Ro);
+        assert_eq!(merged.mounts[2].path, sub.to_string_lossy());
+        assert_eq!(merged.mounts[2].mode, Mode::Rw);
+    }
+
+    // ---- the host home is never mounted (review-3 item 4) ----------
+
+    #[test]
+    fn a_tilde_grant_of_the_whole_home_is_refused() {
+        // The review's exact case: `path = "~/"` (or an absolute or
+        // symlinked spelling of the same tree) would mount the host
+        // home while the report still says it is not. The comparison
+        // is on canonicalized paths, so every spelling is caught.
+        let base = tmpdir("home-exposed");
+        let home = dir(&base, &["home"]);
+        let u = cfg("[[mounts]]\npath = \"~/\"\nmode = \"ro\"\n");
+        let e = merge(u, cfg(""), &user_file(), &sidecar_file(), &home).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::HomeExposed {
+                    relation: HomeRelation::Equal,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_grant_containing_the_home_is_refused() {
+        // `path = "/home"` — an ancestor — is the same exposure; the
+        // review's report-line claim must survive this spelling too.
+        let base = tmpdir("home-contained");
+        let home = dir(&base, &["home"]);
+        // A REAL host-`/home`-shaped ancestor: the parent of the home.
+        let parent = home.parent().unwrap().to_path_buf();
+        let u = cfg(&mount_toml(&parent, "ro"));
+        let e = merge(u, cfg(""), &user_file(), &sidecar_file(), &home).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::HomeExposed {
+                    relation: HomeRelation::Contains,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_symlink_to_the_home_grant_is_caught_by_canonicalization() {
+        // D8's canonicalization is what makes the guard spelling-proof:
+        // a symlink pointing AT the home resolves to the home before
+        // the comparison — and the guard canonicalizes BOTH sides
+        // (see the `home_canon` note in `merge`), so a symlinked
+        // `$HOME` is caught too. An absolute link spelling is used
+        // here; the `~/` spelling is covered by
+        // `a_tilde_grant_of_the_whole_home_is_refused`.
+        let base = tmpdir("home-symlink");
+        let home = dir(&base, &["home"]);
+        let link = base.join("elsewhere");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let u = cfg(&mount_toml(&link, "ro"));
+        let e = merge(u, cfg(""), &user_file(), &sidecar_file(), &home).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::HomeExposed {
+                    relation: HomeRelation::Equal,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_subdirectory_of_the_home_stays_grantable() {
+        // The carve-out D6 has always relied on: `~/.config/git` and
+        // friends grant subdirectories of the home, not the home. The
+        // guard must not refuse the baseline pattern.
+        let base = tmpdir("home-subdir");
+        let home = dir(&base, &["home"]);
+        let sub = dir(&home, &[".config", "git"]);
+        let u = cfg(&mount_toml(&sub, "ro"));
+        merge(u, cfg(""), &user_file(), &sidecar_file(), &home).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_home_value_is_canonicalized_before_the_comparison() {
+        // The reviewer hole: `merge` used to compare canonicalized
+        // sources against the RAW `$HOME` value. When `$HOME` is a
+        // symlink (`/var/usrhome` -> `/home/mhuber`), a `~/` grant
+        // canonicalizes to the real directory and the equality
+        // failed — the whole-home grant slipped through. The guard
+        // now canonicalizes both sides.
+        let base = tmpdir("home-raw-symlink");
+        let real = dir(&base, &["home", "mhuber"]);
+        let alias = base.join("usrhome");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let u = cfg("[[mounts]]\npath = \"~/\"\nmode = \"ro\"\n");
+        let e = merge(
+            u,
+            cfg(""),
+            &user_file(),
+            &sidecar_file(),
+            // `$HOME` spells the SYMLINK, not the real directory.
+            &alias,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::HomeExposed {
+                    relation: HomeRelation::Equal,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_root_grant_is_refused_as_a_home_exposure() {
+        // Review-3 item 4 makes `path = "/"` unsatisfiable for a
+        // mount: the host home is always somewhere below it, so the
+        // whole-host grant can never pass — the report's "the host
+        // home is not mounted" stays true.
+        let u = cfg(&mount_toml(Path::new("/"), "ro"));
+        let e = merge(u, cfg(""), &user_file(), &sidecar_file(), &no_home()).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::HomeExposed {
+                    relation: HomeRelation::Contains,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+
+    // ---- path resolution (docs/design/config.md D8) -------------------
+
+    #[test]
+    fn resolve_path_covers_the_three_spellings() {
+        let home = Path::new("/home/u");
+        let dir = Path::new("/etc/xdg/mysbx");
+        assert_eq!(
+            resolve_path("~/.config/git", home, dir),
+            PathBuf::from("/home/u/.config/git")
+        );
+        assert_eq!(
+            resolve_path("sub/data", home, dir),
+            PathBuf::from("/etc/xdg/mysbx/sub/data")
+        );
+        assert_eq!(
+            resolve_path("../secrets", home, dir),
+            PathBuf::from("/etc/xdg/mysbx/../secrets")
+        );
+        assert_eq!(resolve_path("/abs", home, dir), PathBuf::from("/abs"));
+    }
+
+    #[test]
+    fn tilde_expands_against_home_in_both_layers() {
+        // One home for both layers: there is one invoking user.
+        let base = tmpdir("tilde-both");
+        let home = dir(&base, &["home", "u"]);
+        let granted = dir(&home, &[".config", "git"]);
+
+        let u = cfg("[[mounts]]\npath = \"~/.config/git\"\nmode = \"rw\"\n");
+        let s = cfg("[[mounts]]\npath = \"~/.config/git\"\nmode = \"ro\"\n");
+        let merged = merge(u, s, &user_file(), &sidecar_file(), &home).unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.mounts[0].path, granted.to_string_lossy());
+        assert_eq!(merged.mounts[1].path, granted.to_string_lossy());
+        assert_eq!(merged.mounts[1].mode, Mode::Ro);
+    }
+
+    #[test]
+    fn relative_paths_resolve_per_layer() {
+        // The key per-layer rule: the same relative string in the two
+        // layers resolves against two different directories \u2014 each
+        // layer's own config file directory.
+        let base = tmpdir("relative-per-layer");
+        let user_dir = dir(&base, &["xdg", "mysbx"]);
+        let sidecar_dir = dir(&base, &["repo.mysbx"]);
+        let user_rel = dir(&user_dir, &["granted"]);
+        let sidecar_rel = dir(&sidecar_dir, &["granted"]);
+        let ufile = user_dir.join("config.toml");
+        let sfile = sidecar_dir.join("config.toml");
+
+        // The same relative string in both layers, resolved against two
+        // different directories.
+        let u = cfg("[[mounts]]\npath = \"granted\"\nmode = \"rw\"\n");
+        let s = cfg("[[mounts]]\npath = \"granted\"\nmode = \"ro\"\n");
+        let merged = merge(u, s, &ufile, &sfile, &no_home()).unwrap();
+        assert_eq!(merged.mounts[0].path, user_rel.to_string_lossy());
+        assert_eq!(
+            merged.mounts[1].path,
+            sidecar_rel.to_string_lossy(),
+            "a sidecar relative path must resolve against the sidecar directory"
+        );
+    }
+
+    #[test]
+    fn sidecar_relative_path_does_not_borrow_the_user_directory() {
+        // The negative half of the per-layer rule: a relative path that
+        // exists next to the USER config is not found next to the
+        // sidecar config, and fails there \u2014 with the sidecar named.
+        let base = tmpdir("relative-not-shared");
+        let user_dir = dir(&base, &["xdg", "mysbx"]);
+        let sidecar_dir = dir(&base, &["repo.mysbx"]);
+        let only_user_side = dir(&user_dir, &["only-here"]);
+        let ufile = user_dir.join("config.toml");
+        let sfile = sidecar_dir.join("config.toml");
+
+        let u = cfg("[[mounts]]\npath = \"only-here\"\nmode = \"rw\"\n");
+        let s = cfg("[[mounts]]\npath = \"only-here\"\nmode = \"ro\"\n");
+        let e = merge(u, s, &ufile, &sfile, &no_home()).unwrap_err();
+        match e {
+            Error::Canonicalize {
+                ref file,
+                ref raw,
+                ref path,
+                ..
+            } => {
+                assert_eq!(file, &sfile);
+                assert_eq!(raw, "only-here");
+                assert_eq!(path, &sidecar_dir.join("only-here"));
+                assert_ne!(path, &only_user_side);
+            }
+            other => panic!("wrong error: {other}"),
+        }
+        // The message names the path as written AND the resolved one.
+        let msg = e.to_string();
+        assert!(msg.contains("`only-here`"), "{msg}");
+        assert!(msg.contains("resolved to"), "{msg}");
+    }
+
+    #[test]
+    fn a_sidecar_tilde_path_mounts_what_it_resolves_to() {
+        // The `~/` spelling is expanded against the invoking user's
+        // home in the sidecar layer too, and the resolved path is what
+        // is mounted — no user-config entry involved (D7).
+        let base = tmpdir("tilde-sidecar");
+        let home = dir(&base, &["home", "u"]);
+        let secret = dir(&home, &[".ssh"]);
+
+        let s = cfg("[[mounts]]\npath = \"~/.ssh\"\nmode = \"ro\"\n");
+        let merged = merge(Config::default(), s, &user_file(), &sidecar_file(), &home).unwrap();
+        assert_eq!(merged.mounts.len(), 1);
+        assert_eq!(merged.mounts[0].path, secret.to_string_lossy());
+    }
+
+    #[test]
+    fn dotdot_is_resolved_to_the_real_target() {
+        // `..` is allowed and canonicalizes away; what lands in
+        // `Merged` is the real target, inside or outside the sidecar
+        // directory alike.
+        let base = tmpdir("dotdot");
+        let sidecar_dir = dir(&base, &["repo.mysbx"]);
+        let state = dir(&base, &["repo.mysbx", "state"]);
+        let outside = dir(&base, &["outside"]);
+        let sfile = sidecar_dir.join("config.toml");
+
+        let inside = cfg("[[mounts]]\npath = \"../repo.mysbx/state\"\nmode = \"ro\"\n");
+        let merged = merge(Config::default(), inside, &user_file(), &sfile, &no_home()).unwrap();
+        assert_eq!(merged.mounts[0].path, state.to_string_lossy());
+
+        let escaping = cfg("[[mounts]]\npath = \"../outside\"\nmode = \"ro\"\n");
+        let merged = merge(
+            Config::default(),
+            escaping,
+            &user_file(),
+            &sfile,
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.mounts[0].path, outside.to_string_lossy());
+    }
+
+    #[test]
+    fn load_layers_and_merge_resolve_tilde_and_relative() {
+        // End-to-end through `load_layers`: the user config uses `~/`,
+        // the sidecar a path relative to its own directory.
+        let base = tmpdir("load-resolve");
+        let home = dir(&base, &["home"]);
+        let granted = dir(&home, &["data"]);
+        let sd = dir(&base, &["fake-repo.mysbx"]);
+        let below = dir(&granted, &["sub"]);
+
+        std::fs::create_dir_all(home.join(".config").join("mysbx")).unwrap();
+        std::fs::write(
+            home.join(".config").join("mysbx").join("config.toml"),
+            "[[mounts]]\npath = \"~/data\"\nmode = \"rw\"\n",
+        )
+        .unwrap();
+        // `../home/data/sub`, relative to `<base>/fake-repo.mysbx/`.
+        std::fs::write(
+            sd.join("config.toml"),
+            "[[mounts]]\npath = \"../home/data/sub\"\nmode = \"ro\"\n",
+        )
+        .unwrap();
+
+        let layers = load_layers(&home, None, &sd).unwrap();
+        let merged = merge(
+            layers.user.0,
+            layers.sidecar.0,
+            &layers.user.1,
+            &layers.sidecar.1,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(merged.mounts.len(), 2);
+        assert_eq!(merged.mounts[0].path, granted.to_string_lossy());
+        assert_eq!(merged.mounts[1].path, below.to_string_lossy());
+    }
+
+    // ---- the parent chain (docs/design/config.md D29) -------------------
+
+    /// A minimal chain fixture: writes `name.toml` with the given body
+    /// into `base` and returns its path.
+    fn write_cfg(base: &Path, name: &str, body: &str) -> PathBuf {
+        let p = base.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn chain_order_ancestor_first_and_parents_recorded() {
+        // The whole point of D29: the parent is loaded BEFORE its child
+        // and the fold is ancestor-first, so the child overrides the
+        // scalars the parent set and keeps what only the parent set.
+        let base = tmpdir("chain-order");
+        let parent = write_cfg(
+            &base,
+            "parent.toml",
+            "backend = \"nono\"\n[env]\nFROM_PARENT = \"yes\"\n",
+        );
+        let child = write_cfg(
+            &base,
+            "child.toml",
+            "parent = \"parent.toml\"\nbackend = \"bwrap\"\n[env]\nFROM_CHILD = \"yes\"\n",
+        );
+        let loaded = load_layer_chain(&child, "user", &no_home(), None).unwrap();
+        assert_eq!(loaded.top, child);
+        assert_eq!(loaded.parents, vec![parent]);
+        assert_eq!(loaded.config.backend.as_deref(), Some("bwrap"));
+        assert_eq!(loaded.config.env.len(), 2);
+        assert_eq!(loaded.config.parent, None, "the chain is consumed");
+    }
+
+    #[test]
+    fn grandparent_deep_chain_loads_ancestor_first() {
+        // Chains are supported: grandparent -> parent -> child, folded
+        // ancestor-first — the child keeps every ancestor's keys and
+        // the nearest child wins the SCALARS (an `[env]` key may never
+        // be overridden, only introduced).
+        let base = tmpdir("chain-grandparent");
+        write_cfg(&base, "gp.toml", "backend = \"nono\"\n[env]\nA = \"gp\"\n");
+        write_cfg(
+            &base,
+            "p.toml",
+            "parent = \"gp.toml\"\nbackend = \"podman-gvisor\"\n[env]\nB = \"p\"\n",
+        );
+        write_cfg(
+            &base,
+            "c.toml",
+            "parent = \"p.toml\"\nbackend = \"bwrap\"\n[env]\nC = \"c\"\n",
+        );
+        let loaded = load_layer_chain(&base.join("c.toml"), "user", &no_home(), None).unwrap();
+        assert_eq!(loaded.config.backend.as_deref(), Some("bwrap"));
+        assert_eq!(loaded.config.env["A"], "gp");
+        assert_eq!(loaded.config.env["B"], "p");
+        assert_eq!(loaded.config.env["C"], "c");
+        assert_eq!(
+            loaded.parents,
+            vec![base.join("gp.toml"), base.join("p.toml")]
+        );
+    }
+
+    #[test]
+    fn relative_parent_resolves_against_the_declaring_files_dir() {
+        // A relative `parent` resolves against the directory of the file
+        // that NAMES it — the same per-file rule D8 gives `[[mounts]]`
+        // paths — never against the cwd.
+        let base = tmpdir("chain-relative");
+        let sub = dir(&base, &["sub"]);
+        write_cfg(&sub, "base.toml", "[env]\nX = \"base\"\n");
+        write_cfg(&sub, "child.toml", "parent = \"base.toml\"\n");
+        let loaded = load_layer_chain(&sub.join("child.toml"), "user", &no_home(), None).unwrap();
+        assert_eq!(loaded.parents, vec![sub.join("base.toml")]);
+        assert_eq!(loaded.config.env.get("X").map(String::as_str), Some("base"));
+    }
+
+    #[test]
+    fn tilde_parent_resolves_against_home() {
+        // The `~/` spelling expands against the invoking user's home,
+        // exactly like a `~/` mount path.
+        let base = tmpdir("chain-tilde");
+        let home = dir(&base, &["home"]);
+        dir(&home, &[".config", "mysbx"]);
+        write_cfg(
+            &home.join(".config").join("mysbx"),
+            "shared.toml",
+            "[env]\nX = \"shared\"\n",
+        );
+        write_cfg(
+            &base,
+            "child.toml",
+            "parent = \"~/.config/mysbx/shared.toml\"\n",
+        );
+        let loaded = load_layer_chain(&base.join("child.toml"), "user", &home, None).unwrap();
+        assert_eq!(
+            loaded.config.env.get("X").map(String::as_str),
+            Some("shared")
+        );
+    }
+
+    #[test]
+    fn parents_relative_mounts_canonicalize_against_the_parents_dir() {
+        // Per-file facts survive the fold: a mount written in the
+        // PARENT resolves against the parent's own directory, never
+        // the child's.
+        let base = tmpdir("chain-mounts");
+        let granted = dir(&base, &["shared"]);
+        write_cfg(
+            &base,
+            "parent.toml",
+            &format!("[[mounts]]\npath = \"shared\"\nmode = \"ro\"\n"),
+        );
+        write_cfg(&base, "child.toml", "parent = \"parent.toml\"\n");
+        let loaded = load_layer_chain(&base.join("child.toml"), "user", &no_home(), None).unwrap();
+        assert_eq!(loaded.config.mounts.len(), 1);
+        assert_eq!(
+            PathBuf::from(&loaded.config.mounts[0].path),
+            granted.canonicalize().unwrap()
+        );
+        // The folded mount keeps the in-sandbox dest untouched (it is
+        // not canonicalized against the host — see canonicalize_layer).
+        assert_eq!(loaded.config.mounts[0].dest, None);
+    }
+
+    #[test]
+    fn missing_parent_is_a_hard_error_naming_child_and_resolved_path() {
+        // Unlike an absent base layer, a parent is EXPLICITLY referenced:
+        // its absence is a broken reference and must fail loudly.
+        let base = tmpdir("chain-missing");
+        let child = write_cfg(&base, "child.toml", "parent = \"ghost.toml\"\n");
+        let e = load_layer_chain(&child, "user", &no_home(), None).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("child.toml"), "{msg}");
+        assert!(msg.contains("ghost.toml"), "{msg}");
+        assert!(msg.contains("cannot be resolved"), "{msg}");
+    }
+
+    #[test]
+    fn cycles_terminate_with_an_error_that_lists_the_chain() {
+        // A -> B -> A and a self-parent both terminate: the canonical-
+        // path seen-set catches the repeat on the NEXT visit.
+        let base = tmpdir("chain-cycle");
+        write_cfg(&base, "a.toml", "parent = \"b.toml\"\n");
+        write_cfg(&base, "b.toml", "parent = \"a.toml\"\n");
+        let e = load_layer_chain(&base.join("a.toml"), "user", &no_home(), None).unwrap_err();
+        assert!(e.to_string().contains("cycle"), "{}", e);
+        write_cfg(&base, "self.toml", "parent = \"self.toml\"\n");
+        let e = load_layer_chain(&base.join("self.toml"), "user", &no_home(), None).unwrap_err();
+        assert!(e.to_string().contains("cycle"), "{}", e);
+    }
+
+    #[test]
+    fn cycle_through_a_symlink_is_caught_by_the_canonical_seen_set() {
+        // The same file under two spellings is still the same file: the
+        // seen-set compares canonical paths, so a symlink loop cannot
+        // sneak a cycle past it.
+        let base = tmpdir("chain-cycle-symlink");
+        write_cfg(&base, "real.toml", "parent = \"alias.toml\"\n");
+        std::os::unix::fs::symlink(base.join("real.toml"), base.join("alias.toml")).unwrap();
+        let e = load_layer_chain(&base.join("real.toml"), "user", &no_home(), None).unwrap_err();
+        assert!(e.to_string().contains("cycle"), "{}", e);
+    }
+
+    #[test]
+    fn parent_inside_the_repo_is_refused() {
+        // D3: the sandbox can write the repo, so repo content must not
+        // decide the configuration — a parent resolved INTO the repo
+        // is refused, naming both paths.
+        let base = tmpdir("chain-repo");
+        let repo = dir(&base, &["repo"]);
+        let sd = dir(&base, &["repo.mysbx"]);
+        let inside = write_cfg(&repo, "evil.toml", "[env]\nX = \"repo\"\n");
+        write_cfg(
+            &sd,
+            "config.toml",
+            &format!("parent = \"{}\"\n", inside.display()),
+        );
+        let e = load_layer_chain(&sd.join("config.toml"), "sidecar", &no_home(), Some(&repo))
+            .unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("inside the repository"), "{msg}");
+        assert!(msg.contains("evil.toml"), "{msg}");
+    }
+
+    #[test]
+    fn parent_env_override_is_a_hard_error_naming_both_files() {
+        // The child may ADD `[env]` keys but must not override a
+        // parent-set one — the same asymmetry the sidecar owes the
+        // user config.
+        let base = tmpdir("chain-env-override");
+        write_cfg(&base, "parent.toml", "[env]\nEDITOR = \"vi\"\n");
+        write_cfg(
+            &base,
+            "child.toml",
+            "parent = \"parent.toml\"\n[env]\nEDITOR = \"nvim\"\n",
+        );
+        let e = load_layer_chain(&base.join("child.toml"), "user", &no_home(), None).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("EDITOR"), "{msg}");
+        assert!(msg.contains("parent.toml"), "{msg}");
+        assert!(msg.contains("child.toml"), "{msg}");
+    }
+
+    #[test]
+    fn parent_nix_override_is_a_hard_error_naming_both_files() {
+        // [nix] gets the same asymmetry as [env].
+        let base = tmpdir("chain-nix-override");
+        write_cfg(&base, "parent.toml", "[nix]\nsandbox = \"false\"\n");
+        write_cfg(
+            &base,
+            "child.toml",
+            "parent = \"parent.toml\"\n[nix]\nsandbox = \"true\"\n",
+        );
+        let e = load_layer_chain(&base.join("child.toml"), "user", &no_home(), None).unwrap_err();
+        assert!(e.to_string().contains("nix.sandbox"), "{e}");
+    }
+
+    #[test]
+    fn parent_network_widening_is_a_hard_error() {
+        // The child may tighten `network`, never widen it — a parent's
+        // `none` is a decision the child cannot undo.
+        let base = tmpdir("chain-network");
+        write_cfg(&base, "parent.toml", "network = \"none\"\n");
+        write_cfg(
+            &base,
+            "child.toml",
+            "parent = \"parent.toml\"\nnetwork = \"shared\"\n",
+        );
+        let e = load_layer_chain(&base.join("child.toml"), "user", &no_home(), None).unwrap_err();
+        let msg = e.to_string();
+        assert!(msg.contains("widens the network"), "{msg}");
+        assert!(msg.contains("parent.toml"), "{msg}");
+    }
+
+    #[test]
+    fn parent_nested_virt_reenable_is_a_hard_error() {
+        // Same narrowing rule as network: a parent's `nested-virt =
+        // false` cannot be re-enabled by the child.
+        let base = tmpdir("chain-nestedvirt");
+        write_cfg(&base, "parent.toml", "nested-virt = false\n");
+        write_cfg(
+            &base,
+            "child.toml",
+            "parent = \"parent.toml\"\nnested-virt = true\n",
+        );
+        let e = load_layer_chain(&base.join("child.toml"), "user", &no_home(), None).unwrap_err();
+        assert!(e.to_string().contains("nested-virt"), "{e}");
+    }
+
+    #[test]
+    fn user_chain_folds_before_the_sidecar_in_load_layers() {
+        // The user config's own chain is folded into the user layer
+        // BEFORE the merge sees it; the parents are exposed for the
+        // attribution consumers.
+        let base = tmpdir("chain-user-layer");
+        let home = dir(&base, &["home"]);
+        let xdg = dir(&base, &["xdg"]);
+        dir(&xdg, &["mysbx"]);
+        write_cfg(
+            &xdg.join("mysbx"),
+            "shared.toml",
+            "allow-domains = [\"a.example\"]\n[env]\nFROM_ANCESTOR = \"yes\"\n",
+        );
+        write_cfg(
+            &xdg.join("mysbx"),
+            "config.toml",
+            "parent = \"shared.toml\"\nallow-domains = [\"b.example\"]\n[env]\nFROM_USER = \"yes\"\n",
+        );
+        let sd = dir(&base, &["fake-repo.mysbx"]);
+        write_cfg(&sd, "config.toml", "network = \"none\"\n");
+        let layers = load_layers(&home, Some(&xdg.to_string_lossy()), &sd).unwrap();
+        assert_eq!(
+            layers.user_parents,
+            vec![xdg.join("mysbx").join("shared.toml")]
+        );
+        assert!(layers.sidecar_parents.is_empty());
+        let merged = merge(
+            layers.user.0.clone(),
+            layers.sidecar.0.clone(),
+            &layers.user.1,
+            &layers.sidecar.1,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(merged.env.len(), 2);
+        assert_eq!(merged.allow_domains, vec!["a.example", "b.example"]);
+    }
+
+    #[test]
+    fn the_same_file_may_appear_in_both_chains() {
+        // The seen-set is per chain: the same ancestor may be named by
+        // BOTH chains — here the user config's parent and the sidecar's
+        // parent are the same `shared.toml` — without tripping cycle
+        // detection. The fold puts its keys into both layers, and the
+        // merge accepts it for every ADDITIVE key: the lists
+        // concatenate (user first) and dedupe, so a shared entry
+        // appears twice and survives. A unique-valued key (`[env]`)
+        // would collide — the merge cannot see that both layers
+        // INHERITED it, it sees the sidecar overriding a user-set
+        // variable — which is the documented shape of the rule:
+        // share additive keys, not unique-valued ones.
+        let base = tmpdir("chain-shared-file");
+        let home = dir(&base, &["home"]);
+        let xdg = dir(&base, &["xdg"]);
+        dir(&xdg, &["mysbx"]);
+        write_cfg(
+            &xdg.join("mysbx"),
+            "shared.toml",
+            "allow-domains = [\"shared.example\"]\n",
+        );
+        write_cfg(
+            &xdg.join("mysbx"),
+            "config.toml",
+            "parent = \"shared.toml\"\n",
+        );
+        let sd = dir(&base, &["fake-repo.mysbx"]);
+        write_cfg(
+            &sd,
+            "config.toml",
+            "parent = \"../xdg/mysbx/shared.toml\"\n",
+        );
+        let layers = load_layers(&home, Some(&xdg.to_string_lossy()), &sd).unwrap();
+        assert_eq!(
+            layers.user_parents,
+            vec![xdg.join("mysbx").join("shared.toml")]
+        );
+        // The sidecar's parent is stored in its RESOLVED (canonical)
+        // spelling — see `load_layer_chain`.
+        assert_eq!(
+            layers.sidecar_parents,
+            vec![std::fs::canonicalize(xdg.join("mysbx").join("shared.toml")).unwrap()]
+        );
+        let merged = merge(
+            layers.user.0,
+            layers.sidecar.0,
+            &layers.user.1,
+            &layers.sidecar.1,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(merged.allow_domains, vec!["shared.example"]);
+    }
+
+    #[test]
+    fn fold_two_matches_merges_per_key_resolution() {
+        // The fold rules are the merge rules, minus the defaults and
+        // the host canonicalization: for a chain of two files the
+        // folded user layer merged with an empty sidecar must equal a
+        // direct merge of (ancestor, child).
+        let base = tmpdir("chain-fold-equivalence");
+        let granted = dir(&base, &["granted"]);
+        let ancestor = cfg(&format!(
+            "backend = \"nono\"\nnetwork = \"none\"\n\
+             state-dirs = [\"s1\"]\nforward-env = [\"X\"]\n\
+             allow-domains = [\"a.example\"]\nconnect-ports = [80]\n\
+             [[mounts]]\npath = \"{}\"\nmode = \"ro\"\n\
+             [env]\nA = \"1\"\n",
+            granted.display()
+        ));
+        let child = cfg("network = \"none\"\n\
+             state-dirs = [\"s1\", \"s2\"]\nforward-env = [\"X\", \"Y\"]\n\
+             allow-domains = [\"a.example\", \"b.example\"]\nlisten-ports = [443]\n\
+             [env]\nB = \"2\"\n");
+        let folded = fold_two(
+            ancestor.clone(),
+            child.clone(),
+            &user_file(),
+            &sidecar_file(),
+        )
+        .unwrap();
+        let via_fold = merge(
+            folded,
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        let direct = merge(ancestor, child, &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(via_fold.backend, direct.backend);
+        assert_eq!(via_fold.network, direct.network);
+        assert_eq!(via_fold.env, direct.env);
+        assert_eq!(via_fold.nix, direct.nix);
+        assert_eq!(via_fold.state_dirs, direct.state_dirs);
+        assert_eq!(via_fold.forward_env, direct.forward_env);
+        assert_eq!(via_fold.allow_domains, direct.allow_domains);
+        assert_eq!(via_fold.connect_ports, direct.connect_ports);
+        assert_eq!(via_fold.listen_ports, direct.listen_ports);
+        // Mounts concatenate ancestor-first in both, too.
+        assert_eq!(via_fold.mounts, direct.mounts);
+    }
+
+    #[test]
+    fn profile_folds_sidecar_wins_and_the_fold_matches_the_merge() {
+        // config.md D30 (bd myconfig-011r): `profile` is resolved,
+        // never refused — like `backend`, the later layer wins where
+        // it decided, in `merge` (user→sidecar) and in `fold_two`
+        // (ancestor→child) alike.
+        let merged = merge(
+            cfg("profile = \"base\"\n"),
+            cfg("profile = \"assistant\"\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.profile.as_deref(), Some("assistant"));
+        // Either layer alone decides.
+        let merged = merge(
+            cfg(""),
+            cfg("profile = \"assistant\"\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.profile.as_deref(), Some("assistant"));
+        let merged = merge(
+            cfg("profile = \"assistant\"\n"),
+            cfg(""),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.profile.as_deref(), Some("assistant"));
+        // Neither layer: the gate admits every launcher.
+        let merged = merge(cfg(""), cfg(""), &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert_eq!(merged.profile, None);
+        // The parent-chain fold carries the same rule: the CHILD
+        // wins over the ancestor, the chain result folds into what
+        // `merge` consumes identically.
+        let folded = fold_two(
+            cfg("profile = \"base\"\n"),
+            cfg("profile = \"assistant\"\n"),
+            &user_file(),
+            &sidecar_file(),
+        )
+        .unwrap();
+        assert_eq!(folded.profile.as_deref(), Some("assistant"));
+        let via_fold = merge(
+            folded.clone(),
+            Config::default(),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        let direct = merge(
+            cfg("profile = \"base\"\n"),
+            cfg("profile = \"assistant\"\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(via_fold.profile, direct.profile);
+        assert_eq!(via_fold.profile.as_deref(), Some("assistant"));
+    }
+
+    // ---- git-dirs approval list (review-2 item 1) ------------------------
+
+    #[test]
+    fn git_dirs_of_both_layers_are_canonicalized_and_unioned() {
+        // Approval may come from either trusted layer: the host-wide
+        // user config or the repo's own sidecar (which the sandboxed
+        // payload cannot write, config.md D2/D3). Both are
+        // canonicalized eagerly (D8), so the argv builder compares
+        // symlink-resolved paths on both sides.
+        let base = tmpdir("git-dirs-union");
+        let a = dir(&base, &["main", ".git"]);
+        let b = dir(&base, &["other", ".git"]);
+
+        let merged = merge(
+            cfg(&format!("git-dirs = [\"{}\"]\n", a.display())),
+            cfg(&format!("git-dirs = [\"{}\"]\n", b.display())),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.git_dirs, vec![a, b]);
+    }
+
+    #[test]
+    fn a_dangling_git_dirs_entry_is_a_hard_error() {
+        // Same D8 treatment as mount paths: an approval that does not
+        // resolve is a mistake in the file that wrote it, not a silent
+        // no-op.
+        let e = merge(
+            cfg("git-dirs = [\"/nonexistent/main/.git\"]\n"),
+            cfg(""),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, Error::Canonicalize { key, .. } if key.starts_with("git-dirs")),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn git_dirs_expand_the_home_prefix() {
+        let base = tmpdir("git-dirs-home");
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join("src").join(".git")).unwrap();
+        let merged = merge(
+            cfg("git-dirs = [\"~/src/.git\"]\n"),
+            cfg(""),
+            &user_file(),
+            &sidecar_file(),
+            &home,
+        )
+        .unwrap();
+        assert_eq!(
+            merged.git_dirs,
+            vec![std::fs::canonicalize(home.join("src").join(".git")).unwrap()]
+        );
+    }
+
+    // ---- state-dirs (docs/design/config.md D15) -----------------------
+
+    #[test]
+    fn state_dirs_of_both_layers_concatenate_user_first() {
+        // D15: both layers declare; the user layer's entries come first
+        // (the same layer order as mounts), the sidecar's follow in their
+        // declaration order. Nothing is canonicalized — there is no host
+        // path to resolve.
+        let merged = merge(
+            cfg("state-dirs = [\".local/share/opencode\"]\n"),
+            cfg("state-dirs = [\".cache/hypothesis\", \".local/state/opencode\"]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.state_dirs,
+            vec![
+                ".local/share/opencode",
+                ".cache/hypothesis",
+                ".local/state/opencode",
+            ]
+        );
+    }
+
+    #[test]
+    fn state_dir_duplicates_are_dropped_first_occurrence_wins() {
+        // Unlike mounts, a repeated entry is not two binds: both layers
+        // naming the same entry is one state directory. The FIRST
+        // occurrence is kept, so the order stays the declaration order.
+        let merged = merge(
+            cfg("state-dirs = [\".local/share/opencode\", \".cache/x\"]\n"),
+            cfg("state-dirs = [\".cache/x\", \".local/share/opencode\"]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.state_dirs, vec![".local/share/opencode", ".cache/x"]);
+    }
+
+    #[test]
+    fn nested_state_dirs_are_kept_as_declared() {
+        // A nested entry inside another one (`share/opencode` below
+        // `share`) is NOT cleaned up here: both binds are emitted (the
+        // argv builder validates the layout), and the operator sees the
+        // config they wrote. The useful pattern is one entry per tool
+        // (`.local/share/opencode`), which is what the modules write.
+        let merged = merge(
+            cfg("state-dirs = [\".local/share\"]\n"),
+            cfg("state-dirs = [\".local/share/opencode\"]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.state_dirs,
+            vec![".local/share", ".local/share/opencode"]
+        );
+    }
+
+    #[test]
+    fn an_empty_state_dirs_list_contributes_nothing() {
+        // The default is empty, and so is a layer that does not mention
+        // the key at all (the common case: no state is persisted).
+        let merged = merge(
+            cfg(""),
+            cfg("state-dirs = []\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.state_dirs.is_empty());
+    }
+
+    // ---- the ssh keypair's implicit state entry (docs/design/config.md
+    // D22) -------------------------------------------------------------
+
+    #[test]
+    fn every_run_carries_the_implicit_ssh_state_entry() {
+        // The keypair is unconditional (D22): `effective_state_dirs`
+        // always starts with `.ssh` — the argv builders bind exactly
+        // this list — and a declared entry of the same name wins (no
+        // duplicate).
+        let merged = merge(
+            cfg(""),
+            cfg("state-dirs = [\".local/share/opencode\"]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.effective_state_dirs(),
+            vec![".ssh", ".local/share/opencode"]
+        );
+        // The backing store lives in the sidecar's state tree (D15).
+        assert_eq!(
+            merged.ssh_store_dir(&std::path::Path::new("/synth/repo.mysbx")),
+            std::path::PathBuf::from("/synth/repo.mysbx/state/.ssh")
+        );
+
+        let merged = merge(
+            cfg(""),
+            cfg("state-dirs = [\".ssh\"]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.effective_state_dirs(), vec![".ssh"]);
+    }
+
+    // ---- allow-domains / connect-ports / listen-ports (bd
+    // myconfig-mo3.1) -------------------------------------------
+
+    #[test]
+    fn allowlist_of_both_layers_concatenates_user_first() {
+        // Same rule as state-dirs: both layers declare, user entries
+        // first, sidecar entries after — order-stable, nothing
+        // resolved against the host.
+        let merged = merge(
+            cfg("allow-domains = [\"example.org\"]\nconnect-ports = [443]\nlisten-ports = [8080]\n"),
+            cfg("allow-domains = [\"api.example.org\", \"example.org\"]\nconnect-ports = [22]\nlisten-ports = [9090]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.allow_domains, vec!["example.org", "api.example.org"]);
+        assert_eq!(merged.connect_ports, vec![443, 22]);
+        assert_eq!(merged.listen_ports, vec![8080, 9090]);
+    }
+
+    #[test]
+    fn allowlist_duplicates_are_dropped_first_occurrence_wins() {
+        // A repeated domain or port is one entry; the FIRST occurrence
+        // is kept so the user layer's position survives, exactly like
+        // state-dirs. Ports dedupe numerically, domains by exact
+        // string.
+        let merged = merge(
+            cfg("allow-domains = [\"example.org\", \"mirror.org\"]\nconnect-ports = [443, 22]\nlisten-ports = [8080]\n"),
+            cfg("allow-domains = [\"mirror.org\", \"example.org\", \"example.org\"]\nconnect-ports = [22, 443, 443]\nlisten-ports = [8080, 8080]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.allow_domains, vec!["example.org", "mirror.org"]);
+        assert_eq!(merged.connect_ports, vec![443, 22]);
+        assert_eq!(merged.listen_ports, vec![8080]);
+    }
+
+    #[test]
+    fn host_services_rows_concatenate_user_first_dedupe_by_name() {
+        // D34's merge is D15's: the user layer's rows first, the
+        // sidecar's added, deduplicated BY NAME keeping the first
+        // occurrence. An identical row in both layers is one row.
+        let merged = merge(
+            cfg("[[host-services]]\nname = \"a-svc\"\nport = 8080\n"),
+            cfg(
+                "[[host-services]]\nname = \"b-svc\"\nport = 9090\n[[host-services]]\nname = \"a-svc\"\nport = 8080\n",
+            ),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.host_services.len(), 2);
+        assert_eq!(merged.host_services[0].name, "a-svc");
+        assert_eq!(merged.host_services[0].port, 8080);
+        assert_eq!(merged.host_services[1].name, "b-svc");
+        assert_eq!(merged.host_services[1].port, 9090);
+    }
+
+    #[test]
+    fn host_services_name_conflicts_between_layers_are_a_merge_refusal() {
+        // Two trusted layers disagreeing over one selector is a
+        // REFUSAL, not a first-win: either silent resolution would
+        // drop a row the operator wrote, and two forwards under one
+        // name is a policy the broker argv cannot express.
+        let e = merge(
+            cfg("[[host-services]]\nname = \"a-svc\"\nport = 8080\n"),
+            cfg("[[host-services]]\nname = \"a-svc\"\nport = 9090\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("a-svc") && e.to_string().contains("different ports"),
+            "{e}"
+        );
+        // The same conflict through the parent chain (fold_two) is
+        // the same refusal — the chain folds into the same layer
+        // shape before the merge.
+        let e = fold_two(
+            cfg("[[host-services]]\nname = \"a-svc\"\nport = 8080\n"),
+            cfg("[[host-services]]\nname = \"a-svc\"\nport = 9090\n"),
+            &user_file(),
+            &sidecar_file(),
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("a-svc") && e.to_string().contains("different ports"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn an_omitted_allowlist_layer_contributes_nothing() {
+        // The default is empty, and a layer that does not mention the
+        // keys contributes nothing to any of the three lists.
+        let merged = merge(
+            cfg(
+                "allow-domains = [\"example.org\"]\nconnect-ports = [443]\nlisten-ports = [8080]\n",
+            ),
+            cfg(""),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(merged.allow_domains, vec!["example.org"]);
+        assert_eq!(merged.connect_ports, vec![443]);
+        assert_eq!(merged.listen_ports, vec![8080]);
+
+        let merged = merge(cfg(""), cfg(""), &user_file(), &sidecar_file(), &no_home()).unwrap();
+        assert!(merged.allow_domains.is_empty());
+        assert!(merged.connect_ports.is_empty());
+        assert!(merged.listen_ports.is_empty());
+    }
+
+    // ---- resolve_cli_path (the --ro/--rw additions, cli.md D16) ------
+
+    #[test]
+    fn a_flag_path_resolves_the_three_spellings_like_a_mount_path() {
+        // D8, for the flags: `~/…` expands against $HOME, an absolute
+        // path is itself, a relative one resolves against the CWD — the
+        // directory the operator typed in, not the sidecar's.
+        let base = tmpdir("cli-path");
+        let home = dir(&base, &["home"]);
+        let cwd = dir(&base, &["cwd"]);
+        let under_home = dir(&home, &["granted"]);
+        let abs = dir(&base, &["abs"]);
+        let rel = dir(&cwd, &["rel"]);
+        // absolute
+        assert_eq!(
+            resolve_cli_path(&abs.to_string_lossy(), "--ro", &home, &cwd).unwrap(),
+            abs
+        );
+        // ~
+        assert_eq!(
+            resolve_cli_path("~/granted", "--ro", &home, &cwd).unwrap(),
+            under_home
+        );
+        // relative: resolved against the cwd, NOT against home or base
+        assert_eq!(resolve_cli_path("rel", "--ro", &home, &cwd).unwrap(), rel);
+    }
+
+    #[test]
+    fn a_missing_flag_path_is_a_canonicalize_error_naming_the_flag() {
+        // The run that names the exact spelling is the honest
+        // diagnosis: the error names the flag and the raw value.
+        let base = tmpdir("cli-missing");
+        let home = dir(&base, &["home"]);
+        let cwd = dir(&base, &["cwd"]);
+        let err = resolve_cli_path("does-not-exist", "--ro", &home, &cwd).unwrap_err();
+        match &err {
+            Error::Canonicalize { key, raw, .. } => {
+                assert_eq!(key, "--ro");
+                assert_eq!(raw, "does-not-exist");
+            }
+            other => panic!("wrong error: {other}"),
+        }
+        // The message names the flag spelling.
+        let msg = err.to_string();
+        assert!(msg.contains("`--ro`"), "{msg}");
+        assert!(msg.contains("does-not-exist"), "{msg}");
+    }
+
+    #[test]
+    fn a_flag_path_may_not_expose_the_home() {
+        // Review-3 item 4, for the command line: Equal (the home
+        // itself) and Contains (an ancestor of it) are both refused —
+        // the flags may not re-expose the host home any more than a
+        // layer entry may.
+        let base = tmpdir("cli-home");
+        let home = dir(&base, &["home"]);
+        let cwd = dir(&base, &["cwd"]);
+        // Equal: the home itself.
+        let err = resolve_cli_path(&home.to_string_lossy(), "--rw", &home, &cwd).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::HomeExposed {
+                    relation: HomeRelation::Equal,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // Contains: the base holds the home.
+        let err = resolve_cli_path(&base.to_string_lossy(), "--rw", &home, &cwd).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::HomeExposed {
+                    relation: HomeRelation::Contains,
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // A directory UNDER the home is fine — the guard is about the
+        // whole home, not its children (grant the specific
+        // subdirectory instead).
+        let under = dir(&home, &["specific"]);
+        assert_eq!(
+            resolve_cli_path("~/specific", "--ro", &home, &cwd).unwrap(),
+            under
+        );
+    }
+
+    #[test]
+    fn forward_env_of_both_layers_concatenates_user_first() {
+        // The same concatenation rule as state-dirs: user layer first,
+        // sidecar entries follow; duplicates drop, first occurrence
+        // wins.
+        let merged = merge(
+            cfg("forward-env = [\"TIER_TOKEN\"]\n"),
+            cfg("forward-env = [\"ANTHROPIC_AUTH_TOKEN\", \"TIER_TOKEN\"]\n"),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert_eq!(
+            merged.forward_env,
+            vec!["TIER_TOKEN", "ANTHROPIC_AUTH_TOKEN"]
+        );
+    }
+
+    #[test]
+    fn forward_env_stays_empty_when_neither_layer_declares() {
+        // "Neither layer decided" is the empty list, and the CLI reads
+        // that as "apply the built-in default" — never as "forward
+        // nothing".
+        let merged = merge(
+            cfg("backend = \"bubblewrap\"\n"),
+            cfg(""),
+            &user_file(),
+            &sidecar_file(),
+            &no_home(),
+        )
+        .unwrap();
+        assert!(merged.forward_env.is_empty());
+    }
+}

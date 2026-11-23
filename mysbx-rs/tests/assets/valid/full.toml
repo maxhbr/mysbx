@@ -1,0 +1,102 @@
+# Every key of the schema, as a sidecar config would use them (`Config::KEYS`
+# in src/config.rs pins the set). The repo itself is not part of the schema —
+# it is implicit (config.md D13).
+#
+# The parent chain (config.md D29): this file inherits from `parent.toml`
+# (same directory), which is loaded directly before it. Paths use the
+# D8 spellings: absolute, `~/…`, or relative to this file's directory.
+parent = "parent.toml"
+
+backend = "bwrap"
+
+# The launcher profile (config.md D30): a run of this configuration
+# is refused (exit 70) unless it starts through the `assistant`
+# launcher — the mysbx-assistant binary of `profiles.<name>`. A
+# consistency contract, not a security boundary: the tool closure
+# is the launcher's own either way.
+profile = "assistant"
+
+# The agent the interactive session starts (config.md D32): a string
+# KIND of the pinned registry — never a command. The entry scripts
+# resolve the kind to the command they start.
+default-agent = "pi"
+
+network = true
+
+# Nested virtualization (config.md D27): hand a `microvm-qemu` run
+# hardware virtualization so VMs can be developed inside the sandbox.
+# Tri-state like `network`: this layer decides nothing here.
+nested-virt = false
+
+# The multiplexer (config.md D17): the INTERACTIVE payload is a session
+# of the named multiplexer instead of a plain shell (`mysbx run -- CMD`
+# is unaffected, cli.md D11). One of "tmux", "workmux", "herdr",
+# "aoe", "orca", "none". The private socket directory is not
+# configurable: it always lives at /mysbx-home/.mysbx-tmux, inside the
+# sandbox home tmpfs, so it can never be shared with a host tmux server
+# or with another sandbox.
+multiplexer = "workmux"
+
+# The display (config.md D18): how a Wayland compositor reaches the
+# sandbox — `off` for a headless run (the default), `waypipe` for the
+# per-run waypipe channel. The guest display socket always lives at
+# /mysbx-home/wayland-0, inside the sandbox home tmpfs; the host
+# compositor socket and $XDG_RUNTIME_DIR are never bound.
+display = "waypipe"
+
+# State directories (config.md D15): sandbox-home-relative paths whose
+# content persists in the sidecar across runs — backed by
+# `<repo>.mysbx/state/<entry>` and bound rw at `/mysbx-home/<entry>`.
+state-dirs = [".local/share/opencode", ".local/state/opencode"]
+
+# Git metadata outside the work tree (config.md D13): the approval list
+# for the targets a repo's `.git` FILE may point at. A path here in
+# either layer approves it; the pointer inside the repo approves nothing.
+git-dirs = ["/home/user/src"]
+
+# Host variables forwarded at launch (config.md D6): NAMES only, never
+# values — a credential stays in the host environment.
+forward-env = ["OPENAI_API_KEY"]
+
+# The network allowlist (bd myconfig-mo3.1/myconfig-6di.2): the domains
+# the sandbox may connect to and the TCP ports it may connect to and
+# listen on. Backend-agnostic policy — the `nono` backend enforces them
+# (per-domain via its proxy, per-port via Landlock/seccomp); a backend
+# that cannot enforce them refuses the run instead of ignoring them.
+allow-domains = ["api.openai.com", "github.com"]
+connect-ports = [443, 22]
+listen-ports = [8080]
+
+# Resource limits (config.md D23): the podman backends enforce them, the
+# others warn. A krun VM takes whole vCPUs and more than 128 MiB.
+# `scratch-size` caps the per-run nix scratch disk (64 MiB floor).
+memory = "8g"
+cpus = 4
+scratch-size = "32g"
+pids-limit = 512
+
+# The nix store the sandbox sees (docs/design/guest-store.md): `host` is
+# the whole read-only host store (the pre-key behaviour); `baked` would
+# run the VM backends on their own store disk instead and is refused on
+# this backend.
+store = "host"
+
+[[mounts]]
+path = "/home/user/.config/pi"
+mode = "ro"
+
+[[mounts]]
+path = "/home/user/.cache/mysbx/project"
+dest = "/home/user/.cache"
+mode = "rw"
+
+[env]
+TERM = "xterm-256color"
+LANG = "C.UTF-8"
+
+# Nix settings forwarded into the sandbox (bd myconfig-j23): the
+# backends render the table as NIX_CONFIG, which nix reads in addition
+# to its conf files.
+[nix]
+experimental-features = "nix-command flakes"
+sandbox = "false"

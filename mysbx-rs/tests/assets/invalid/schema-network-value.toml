@@ -1,0 +1,4 @@
+# D20/fvi (bd myconfig-fvi): `network = "public"` is now a REAL value
+# (the broker's deny-set lane) — an unknown spelling stays a schema
+# error, so the fixture uses a spelling that will never exist.
+network = "Internet"

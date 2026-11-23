@@ -1,0 +1,501 @@
+mysbx - my sandboxing tool
+
+Usage:
+  mysbx [--detach] [--dry-run] [--verbose] [--multiplexer <mux>] [--agent <kind>] [--backend <name>] [--session <name>] [--sidecar <path>] [--config <path>] [--ro <path>]... [--rw <path>]...
+  mysbx run [--dry-run] [--verbose] [--result] [--timeout <seconds>] [--backend <name>] [--session <name>] [--sidecar <path>] [--config <path>] [--ro <path>]... [--rw <path>]... -- COMMAND...
+  mysbx gui [ARG...]
+  mysbx fetch | merge | push | diff NAME [verb-arguments...]
+  mysbx session list | session destroy NAME [--force] | session hunk NAME
+  mysbx worktree list | worktree diff NAME | worktree hunk NAME
+  mysbx status
+  mysbx attach [--session <name>]
+  mysbx doctor [BACKEND...]
+  mysbx diagnose egress [--run <pid>] [--json] [--verbose]
+  mysbx tui
+  mysbx ssh-pubkey
+  mysbx [COMMAND]
+
+The same binary, second name:
+  mysbx-once [run -- CMD | gui | tui | doctor | diagnose egress | version | help | the bare form] \
+             [--dry-run] [--verbose] [--backend <name>] [--multiplexer <mux>] [--agent <kind>] [--ro <path>]... [--rw <path>]...
+                one sandbox run for any checkout, with NO persistent
+                setup: the sidecar and the __worktrees sibling live in a
+                private temp dir for one run and are removed when it
+                ends (an existing <repo>.mysbx is ignored, not loaded);
+                the forms that need persistent state — init, edit,
+                status, the session/worktree groups, fetch/merge/push/
+                diff, attach, ssh-pubkey, --session, --sidecar,
+                --config, --result/--timeout, --detach/--detachable — are
+                refused with exit 70 (D22)
+
+Commands:
+  (none)        enter an interactive sandbox shell for the current repo;
+                the repo must have been initialized with `mysbx init`
+                first — a run creates nothing;
+                for `mysbx-once` the bare form is the session picker
+                instead (see `tui`);
+                with `multiplexer = "tmux"|"workmux"|"herdr"|"aoe"|"orca"` in
+                a config layer this is a session of that multiplexer
+                instead of a bare shell, on a socket inside the sandbox
+  run -- CMD... run one command in the sandbox; everything after `--` is
+                passed to the command verbatim; needs `mysbx init` too.
+                With `--result` the run does not exec the payload: it
+                waits for it, writes its outcome to
+                `<repo>.mysbx/result.json` and exits by the interpreted
+                contract (`0` completed, `1` failed, `124` timed out,
+                `130`/`143` cancelled, `70` infrastructure error) —
+                `--timeout <seconds>` bounds it; without `--result`
+                the payload's own exit code propagates unchanged and
+                no result file is written
+  gui [ARG...]  open an alacritty terminal in the current directory
+                and run `mysbx ARG...` in it; everything after the
+                verb is passed to that inner mysbx verbatim — so
+                `mysbx gui --multiplexer herdr` starts the session in
+                a window. No sandbox is started by `gui` itself: the
+                inner invocation is the run and reports its own
+                errors in the window. When the run is over the window
+                prints `mysbx: finished successfully` (or `finished
+                with status N`) and is held open, so a silent window
+                still has a live process in it. This form needs a
+                graphical session (Wayland/X11) and returns as soon as
+                the window opens — detached like `mysbx gui & disown`,
+                so the shell prompt comes back immediately and the
+                window survives the terminal it was typed in
+  init          create the sidecar directory next to the current repo;
+                the only command that initializes a repo; idempotent:
+                an existing config.toml is never rewritten
+  init --approve-git-dirs
+                additionally approve the git metadata directories the
+                repo still needs in an EXISTING config.toml — the
+                recovery for a config created without approvals (by
+                `mysbx edit`, by hand, or before the checkout became a
+                linked worktree); adds only missing entries
+  edit          open the sidecar config.toml of the current repo in
+                $EDITOR (or $VISUAL); creates it first when missing,
+                like `init` would. The host-wide user config is
+                not what this edits
+  fetch NAME    bring the session branch agent/mysbx/NAME of the
+                named session into the host repo — a fast-forward-only
+                fetch of the session's clone, fully qualified on both
+                sides, no tags: an absent host-local branch is
+                created, an ancestor is advanced, a diverged or
+                rewound one is REJECTED without being touched
+                (rebased session history stays an explicit operator
+                action). The host repo learns nothing permanent
+                about the clone: no remote is configured. No sandbox
+                is started; the repo is the one the current directory
+                resolves to. With --dry-run the exact git commands
+                are printed instead
+  merge NAME [--no-ff|--ff|--squash] [-- GIT-MERGE-ARGS...]
+                merge the fetched session branch into the currently
+                checked-out branch of the host repo. Refuses a
+                detached HEAD and a dirty host tree first; --no-ff is
+                the default, --ff/--squash/explicit git-merge args
+                pass through. After the fetch the merge consumes the
+                EXACT ref refs/heads/agent/mysbx/NAME — never the
+                bare name a same-named tag could shadow — and on
+                success the fetched host-local ref is deleted again
+                (it was the ferry copy); on conflict it stays, with
+                the recovery hint. No sandbox is started
+  push NAME [REMOTE]
+                publish the session branch: the implicit fetch
+                first (the pushed ref is current), then
+                `git push REMOTE refs/heads/…:refs/heads/…` through
+                the HOST REPO's own remotes — REMOTE defaults to its
+                `origin`. Explicit, non-forced, fully qualified.
+                git's own exit code and diagnostics pass through
+  diff NAME     the changes on the session branch since it diverged
+                from the host's HEAD: the implicit fetch, then the
+                THREE-DOT diff `git diff
+                HEAD...refs/heads/agent/mysbx/NAME` — not the host's
+                own drift. git's own exit code and diagnostics pass
+                through
+  session list  the sessions of the current repo, one line per
+                `clones/` entry — the directory is the registry —
+                with the name, the session branch
+                `agent/mysbx/NAME`, and the ahead-count (the commits
+                in the session branch that the host repo does not
+                have; `-` when no honest number can be computed). An
+                entry without `.git` is debris of an interrupted
+                creation and is marked as such. Starts no sandbox;
+                with --dry-run the exact git probe commands are
+                printed instead
+  session destroy NAME [--force]
+                remove the named session's clone — a guarded removal
+                (intrinsic properties, not location trust): the
+                resolved path must be strictly inside
+                `<repo>.mysbx/clones/`, its basename must equal NAME,
+                never the sidecar root, never `/`. REFUSES while the
+                session branch holds commits the host repo does not
+                have (unmerged work) unless --force is given — the
+                refusal names the branch and the merge to run
+                instead. The clone is plain `rm -rf`'d (it is
+                standalone, no worktree bookkeeping), the per-session
+                result file `clones/NAME.json` goes with it, the
+                host repo is untouched and a host-local
+                `agent/mysbx/NAME` branch left by a fetch is kept —
+                it is the operator's imported copy. With --dry-run
+                the exact probe and removal commands are printed
+                instead, and nothing is removed
+  session hunk NAME
+                the session's diff — the same range `mysbx diff NAME`
+                shows — in the interactive `hunk` viewer: the implicit
+                fast-forward fetch of the session branch into the host
+                repo, then `hunk diff
+                HEAD...refs/heads/agent/mysbx/NAME` exec'd with the
+                host repo as the working directory — the tool owns
+                the terminal and its exit code propagates unchanged,
+                like `$EDITOR` does for `mysbx edit`. Refuses a session
+                without a `.git` (debris). With --dry-run the exact
+                fetch and `hunk` commands are printed instead
+  worktree list the host's workmux worktrees — the directories of the
+                `<repo>__worktrees` sibling — one line per entry with
+                the handle, the checked-out branch, and the
+                ahead-count (the commits in the worktree's branch that
+                the base branch does not have; `-` when no honest
+                number can be computed). An entry without a `.git`
+                pointer is debris and is marked as such. Starts no
+                sandbox; with --dry-run the exact git probe commands
+                are printed instead
+  worktree diff NAME
+                the changes on the named worktree's branch since it
+                diverged from its BASE branch: the THREE-DOT diff
+                `git -C <worktree> diff <base>...<branch>`. The base
+                is workmux's own record —
+                `branch.<branch>.workmux-base` of the host repo's
+                config — falling back to `main`, then the host
+                repo's HEAD when no record exists; the base
+                that answered is reported to stderr. git's own exit
+                code and diagnostics pass through
+  worktree hunk NAME
+                the same three-dot range in the interactive `hunk`
+                diff viewer, exec'd with the worktree as the working
+                directory — the tool owns the terminal and its exit
+                code propagates unchanged, like `$EDITOR` does for
+                `mysbx edit`. With --dry-run the exact `hunk`
+                invocation is printed instead
+  status        the one-command overview of this repo's mysbx setup,
+                host-side (no sandbox is started): the resolved repo
+                and sidecar with the init state (inited, or `not
+                inited` with the `mysbx init` hint), the effective
+                configuration a run would use — the backend (with
+                the layer that contributed it; when the sidecar is
+                not inited, from the user layer alone, with the
+                run-refusal named), the multiplexer, the network
+                sense — and the session and worktree registries in
+                the SAME one-line format `session list` and
+                `worktree list` print (or a short `none` line each).
+                Exit 0 even on a not-inited repo: status reports the
+                state, it never judges it. Takes no nested verbs;
+                --verbose is refused (no run to report on) and
+                --dry-run is accepted as a plain print (the verb has
+                no side effects)
+  attach [--session NAME]
+                connect this terminal to the detached run of the
+                live repo, or of the session NAME — a host-side verb
+                like `status`: the repo comes from the cwd, no
+                sandbox is started. It ends in an exec of
+                `dtach -a <socket> -r winch -z`, so dtach owns the
+                terminal and its exit code propagates; the detach
+                key is dtach's default `^\`. A live socket means a
+                live run whatever the record says. A finished record
+                is printed once, removed, exit 70 — the same code a
+                lost run (its dtach master is gone) and no
+                registered run give. Refused without a terminal on
+                stdin (70). Takes only --session and --dry-run;
+                --dry-run prints the dtach attach argv and touches
+                the registry not at all
+  doctor [BACKEND...]
+                host health check of the configured backend, or of
+                each BACKEND named (bubblewrap, podman-gvisor, nono,
+                podman-krun, krun): the runtime binaries the wrapper
+                pins, a throwaway sandbox start, the container image
+                and its freshness, /dev/kvm for the VM backends, the
+                launcher and rootfs pins for `krun`, the Landlock
+                ABI for nono, and the model endpoint through the
+                backend's network. One OK/WARN/FAIL line per check
+                with a fix hint (SKIP for a probe whose dependency
+                failed) and a final problem count. A FAIL
+                means the backend cannot start, a WARN does not stop
+                it (a stale image, an unreachable endpoint). Exits 1
+                when any check fails, 70 when the configuration
+                cannot be loaded. Global flags are refused
+  diagnose egress [--run <pid>] [--json] [--verbose] [--dry-run]
+                read the `network = "proxy-only"` broker's decision log
+                back (docs/design/egress.md E4). The broker writes one
+                JSON object per decision to
+                `<repo>.mysbx/egress/<pid>/decisions.jsonl` — outside the
+                directory the sandbox binds, so the payload cannot read
+                it — and this verb is how an operator does: per run, the
+                channel it opened, how many connections were admitted,
+                and how many hit an unreachable upstream or an I/O
+                failure; with --verbose, the trailing decision lines.
+                `--run <pid>` narrows it to one run, `--json` prints one
+                object per run for a script. Read-only: no sandbox
+                starts, nothing is written, and it works on a host whose
+                forwarder is stopped. Exit 0 with a "nothing recorded"
+                line when there is no log — it reports, it does not
+                judge (the `status` precedent)
+  tui           the session picker (docs/design/tui.md): the
+                full-screen form before an interactive launch — one
+                row per decision a one-run override flag already
+                carries (backend, multiplexer, default-agent),
+                cycled with the arrow keys; Enter composes the
+                flags and dispatches into the sandbox, Esc or `q`
+                exits 0 before anything starts. Needs a terminal
+                on both stdin and stdout (exit 70 in pipes,
+                suggesting the bare form). Takes no flags and no
+                tail. The bare `mysbx-once` form IS the picker
+                (T8): typed with no verb and no flag it opens
+                here, seeded from the user layer alone
+  ssh-pubkey   print the PUBLIC half of this repo's sandbox ssh
+                keypair (<repo>.mysbx/state/.ssh/id_ed25519.pub) —
+                the value to register as a GitHub deploy key or a
+                gitolite keydir entry; the private key never leaves
+                the sidecar/sandbox. Host-side, no sandbox is
+                started. The keypair is always generated (the verb
+                enforces the run lifecycle: a
+                missing pair is generated, an incomplete one
+                repaired, an existing one left untouched).
+                Takes no nested verbs;
+                --verbose is refused and --dry-run prints what
+                would happen without generating anything
+  podman-load-image
+                load the agent container image (the one both podman backends,
+                `podman-gvisor` and `podman-krun`, run) into Podman;
+                supports `--force`, `--test`, `--image <ref>`, `--help`
+  version       print the version
+  help          print this help
+
+Options:
+  --detach     start the bare form's sandbox under a host-side dtach
+                master and return once the run is up: the terminal can
+                close, the sandbox keeps running (docs/design/
+                detach.md). It works without a terminal on stdin, so
+                scripts and agents can start one. One detached run per
+                workspace — a second --detach for the live repo or a
+                session is refused and names `mysbx attach`, the
+                command that reconnects later. Bare form only: every
+                verb rejects the flag, and inside a detached run it is
+                refused too. Needs $XDG_RUNTIME_DIR (the registry of
+                detached runs lives there) and a usable dtach
+                (MYSBX_DTACH); with --dry-run the dtach launcher argv
+                is printed, a blank line, then the backend argv the
+                detached run would spawn — nothing is created.
+                podman-gvisor and podman-krun refuse it until their
+                container names are per run (bd myconfig-cad)
+  --detachable the same as --detach, then attaches the current
+                terminal immediately — the "start working now,
+                detach later" form, the exact composition
+                `mysbx --detach && mysbx attach` under one lock. It
+                needs a terminal on stdin (70 otherwise, --dry-run
+                exempt: it prints what --detach --dry-run prints).
+                Bare form only, like --detach; one detached run per
+                workspace
+  --dry-run     print the exact bwrap invocation — the executable
+                (argv[0]) first, then the sandbox argv, one argument
+                per line — and exit; must precede the command, creates
+                nothing and runs no command. An uninitialized repo is
+                refused here too: the sidecar is part of the run it
+                would print. With `--session`, the git commands of the
+                clone creation are printed in the same format before
+                the argv when this is the session's first run. With the
+                handoff verbs (fetch/merge/push/diff), the exact git
+                commands of the handoff are printed in the same format
+                instead of run; with the session verbs (session list,
+                session destroy, session hunk) the exact probe and
+                removal commands are printed the same way; with the
+                worktree verbs (worktree list, worktree diff, worktree
+                hunk) the exact probe and diff commands are printed the
+                same way
+  --verbose     print the run configuration (repo, config files, backend,
+                network, mounts, environment, payload) to stdout with a
+                `## ` prefix before running; must precede the command.
+                Note: [env] values are printed verbatim and may be secrets
+  --multiplexer <mux>
+                the multiplexer of THIS interactive run, overriding the
+                `multiplexer` of the config layers for one invocation —
+                the next run uses the configuration again. <mux> is one
+                of: tmux, workmux, herdr, aoe, orca, none (the same closed set
+                as the config key); `none` forces the plain shell. Bare
+                form only: a `run -- CMD` never starts a session, and
+                every other verb rejects the flag. A value this build
+                pinned no entry for is a refused run, like a config
+                layer's; `orca` additionally requires the `bubblewrap`
+                backend — its Electron/AppImage payload cannot run
+                under `nono` (bd myconfig-2m8) or `podman-gvisor`, and
+                the selection is refused there, never a broken
+                half-run.
+                layer selecting it
+                Shorthands (bd myconfig-6tt): every value is also its
+                own flag — `--tmux`, `--workmux`, `--herdr`, `--aoe`,
+                `--orca`, `--none` == `--multiplexer <mux>`. Pure
+                aliases with the same position rules and refusals;
+                a shorthand together with the long form (or another
+                shorthand) in one invocation is a usage error naming
+                both
+  --agent <kind>
+                the agent the interactive session of THIS run starts,
+                overriding the `default-agent` of the config layers
+                for one invocation — the next run uses the
+                configuration again (config.md D32). <kind> is one of
+                the agents this build pinned (MYSBX_AGENT_NAMES):
+                `pi`, `opencode`, whatever the host registered in
+                myconfig.ai.dev.mysbx.agents. The kind names an agent
+                of the pinned registry, never a command — a value
+                failing the [a-z][a-z0-9_-]{0,31} grammar is a usage
+                error (2), an unpinned kind a refused run (70) naming
+                the carried set. Bare form only: `run -- CMD` starts
+                no agent, and every other verb rejects the flag.
+                `--no-agent` starts the session without one,
+                overriding a resolved configuration key; any two
+                selections in one invocation (long form, shorthand,
+                `--no-agent`) are a usage error naming both. The
+                resolved agent reaches the sandbox's entry scripts as
+                MYSBX_AGENT_KIND / MYSBX_AGENT_COMMAND /
+                MYSBX_AGENT_ARGC / MYSBX_AGENT_ARG1..N.
+                Shorthands: every pinned kind is also its own flag —
+                `--pi` == `--agent pi`, `--opencode` ==
+                `--agent opencode`. Pure aliases with the same
+                position rules and refusals
+  --backend <name>
+                the sandbox backend of THIS run, overriding the
+                `backend` of the config layers for one invocation —
+                the next run uses the configuration again. <name> is
+                one of: bubblewrap, podman-gvisor, nono, podman-krun,
+                krun, microvm-qemu, microvm-ch (the same accepted
+                set the pipeline enforces on the configuration, the
+                registry of mysbx-rs/src/backends.rs); anything else
+                is a refused run (exit 70) naming the set, never a silent
+                fallback — and neither layer has to name a backend
+                for the flag to select one. `podman-krun` is `podman-gvisor` under
+                the OCI runtime crun built against libkrun — a
+                rootless KVM microVM per run; `krun` drives libkrun
+                DIRECTLY (no podman, no OCI image — the read-only
+                host store IS the toolchain story, bd
+                myconfig-dak/D3). Either VM backend needs /dev/kvm
+                access (a refused run without it). Valid before the
+                verb and after it for `run`; every other verb
+                rejects it
+                Shorthands (bd myconfig-6tt): every value is also its
+                own flag — `--bubblewrap`, `--podman-gvisor`,
+                `--nono`, `--podman-krun`, `--krun` == `--backend
+                <name>`. Pure aliases with the same position rules
+                and refusals; a shorthand together with the long
+                form (or another shorthand) in one invocation is a
+                usage error naming both
+  --session <name>
+                run in the named session's clone (the clone mode of
+                docs/design/workspace.md): the session's standalone
+                git repository `<repo>.mysbx/clones/NAME` is bound
+                rw at the repo's own path, the host repo itself is
+                not mounted at all, every configured mount is forced
+                read-only and `--rw` is refused — the clone is the
+                only writable bind. The FIRST `--session NAME` run
+                creates the clone from the host repo's current HEAD
+                on the session branch `agent/mysbx/NAME`
+                (continuing at an existing tip when an earlier
+                session left the branch in the host repo); an empty
+                host repo and a host branch named `agent` are
+                refused. <name> matches [A-Za-z0-9][A-Za-z0-9._-]{0,63}
+                — no slashes, no leading dot; anything else is a
+                usage error. With `run --result` the outcome is
+                written to `<repo>.mysbx/clones/NAME.json` instead
+                of result.json. Valid before the verb and after it
+                for `run`; every other verb rejects it. There is no
+                configuration for sessions: the flag is the whole
+                switch, and `clones/` is the registry
+  --sidecar <path>
+                the sidecar directory of THIS invocation, overriding
+                the derived `<repo>.mysbx` sibling for one run — the
+                repository is still the one the current directory
+                resolves to, and the next run derives it again
+                (cli.md D30). <path> is a host path in the same three
+                forms a `--ro`/`--rw` path accepts (absolute,
+                `~/…` expanded against $HOME, or relative to the
+                current directory) and must exist: a run requires an
+                initialized sidecar, so a directory without its
+                config.toml is refused with the `mysbx init` hint,
+                exactly like a missing derived sidecar. The sidecar
+                must not be — or contain — the host home, and a
+                `.git` pointer at it (in either direction) is refused
+                like the derived sidecar's. Valid before the verb and
+                after it for `run`; every other verb rejects it, and
+                so does `mysbx-once` (its sidecar is the temp root)
+  --config <path>
+                the config file whose layer replaces the sidecar
+                layer of THIS invocation — the sidecar directory
+                itself (state, clones, result.json, the ssh keypair)
+                stays the derived one (or the one `--sidecar`
+                named), only the second configuration layer is read
+                from the named file (cli.md D31). <path> is a host
+                path in the same
+                three forms a `--ro`/`--rw` path accepts (absolute,
+                `~/…` expanded against $HOME, or relative to the
+                current directory) and must exist: the named file is
+                the layer the operator chose, a missing one is a
+                canonicalize error naming it (not the `mysbx init`
+                hint — that command would write a DIFFERENT file, the
+                sidecar's own). A file inside the repository is
+                refused (config.md D3: the sandbox can write the
+                repo, so repo content must not decide the
+                configuration), and so is a path that is — or
+                contains — the host home. Valid before the verb and
+                after it for `run`; every other verb rejects it, and
+                so does `mysbx-once` (its config layer is the temp
+                root's own, a named file would be read by no one)
+  --ro <path>   bind one more host file or directory into the sandbox
+                of THIS run, read-only — on top of every `[[mounts]]`
+                entry of the config layers, in addition to them, never
+                replacing anything. <path> is a host path in the same
+                three forms a `[[mounts]]` path accepts (absolute,
+                `~/…` expanded against $HOME, or relative to the
+                current directory) and must exist. Repeatable: one
+                bind per value, every --ro before every --rw (so --rw
+                wins a same-path tie no matter the typing order), the
+                values of each flag in the order given. Valid before the
+                verb and after it for `run`; every other verb rejects
+                it. A path that is — or contains — the host home is
+                refused, exactly like a config entry naming it. The
+                next run uses the configuration again
+  --rw <path>   the same, read-write: the payload may write the host
+                path through the bind. The next run uses the
+                configuration again — for a persistent grant, put a
+                `[[mounts]]` entry in the sidecar config (`mysbx edit`)
+  --result      with `run -- CMD`: wait for the payload and record its
+                outcome in `<repo>.mysbx/result.json` (state, exit
+                code, payload exit code or signal, timestamps, the
+                timeout budget) instead of exec'ing it — the exit code
+                is mysbx's interpreted one, the payload's stdout is
+                untouched and the file's path is printed to stderr.
+                Valid before the verb and after it for `run`; every
+                other invocation rejects it — an interactive shell has
+                no consumable outcome
+  --timeout <seconds>
+                the budget of a `--result` run: when the payload
+                outlives it, the whole sandbox process group is
+                killed and the run is recorded as `timed-out`, exiting
+                `124`. Requires `--result` — a plain run ends in an
+                exec, and no budget can apply to a process that is
+                no longer mysbx. A positive whole number of seconds
+  -h, --help    print this help
+  -V, --version print the version
+
+Exit codes (cli.md D8):
+  0             success — the payload exited 0 (a `--result` run:
+                state `completed`)
+  1             the payload failed — its own non-zero exit code under
+                the exec passthrough, or the `failed` state of a
+                `--result` run (a payload killed by a signal records
+                the signal in the result file)
+  2             usage error — the command line is wrong
+  70            infrastructure error — mysbx's own runtime failure:
+                the command line was fine but the run it named could
+                not happen (no sidecar, unparsable config, no backend,
+                the backend could not be started). `70`, not `1`, so a
+                payload's own `1` can never be mistaken for the
+                tool's failure
+  124           a `--result` run exhausted its `--timeout` budget
+  130 / 143     a `--result` run was cancelled — SIGINT / SIGTERM
+                arrived while mysbx waited; the sandbox was killed and
+                the state is `cancelled` (the shell's 128 + signum)
